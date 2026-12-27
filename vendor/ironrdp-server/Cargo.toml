@@ -41,7 +41,7 @@ __bench = ["dep:visibility"]
 
 [dependencies]
 anyhow = "1.0"
-tokio = { version = "1", features = ["net", "macros", "sync", "rt"] } # public
+tokio = { version = "1", features = ["net", "macros", "sync", "rt", "io-util", "time"] } # public
 tokio-rustls = "0.26" # public
 async-trait = "0.1"
 # path = "../ironrdp-*" entries dropped — we live outside the upstream

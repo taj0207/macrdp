@@ -3,7 +3,7 @@
 Local fork of ironrdp-server 0.10.0, pulled in via `[patch.crates-io]` in
 `Cargo.toml`. The audio-lag control in the dedicated `dispatch_audio` task
 (carved out of `dispatch_server_events`) is the live divergence. Keep this
-vendor dir until (2)/(3)/(4)/(5)/(6)/(8)/(9)/(10)/(11)/(12)/(13)/(14)/(15)/(16)/(18)/(19)/(20)/(21)/(22)/(23)/(25) below are upstreamed
+vendor dir until (2)/(3)/(4)/(5)/(6)/(8)/(9)/(10)/(11)/(12)/(13)/(14)/(15)/(16)/(18)/(19)/(20)/(21)/(22)/(23)/(25)/(26) below are upstreamed
 AND released — #1276 landing is NOT sufficient. ((7) was HARVESTED at the a5d1c682 pin bump — see (7).)
 **(23) is now UPSTREAMED — Devolutions/IronRDP#1476 MERGED 2026-09-08 (`5198cde0`) — so it drops at the
 next pin bump; it is still listed above because the code is still IN this fork until that bump. Read (23)'s
@@ -2036,3 +2036,42 @@ de-vendor note before doing it: upstream defaults to `ConnectionPolicy::Queue` a
     fires exactly once per connection that is actually served — never for a
     reactivation, never for a losing candidate. Off by default (`None`), so the
     upstream-shaped path is byte-identical unless macrdp installs the handle.
+
+(26) Trusted PROXY protocol v2 header on loopback connections —
+    `set_trust_proxy_header` (NOT upstreamed; added 2026-12-27, fork
+    taj0207/macrdp, stage 1 of the tailnet-sidecar plan). Off by default; the
+    accept path is byte-identical unless macrdp's `--trust-proxy-header` is set.
+    **Why:** a local sidecar (Go + tsnet) terminates the overlay network and
+    dials the server over loopback, so every relayed client would look like
+    `127.0.0.1` with a ~0 ms kernel RTT. Two consequences, both bad: macrdp's
+    `AuthGuardHandler` exempts loopback from rate-limit/lockout (the whole
+    tailnet could brute-force the password, and the audit log shows only
+    127.0.0.1), and the link-aware logic (blank-recovery RTT gate, adaptive
+    bitrate seed, multitransport RTT gate) treats a WAN client as LAN.
+    **What:** new `src/proxy_header.rs` (pub module) reads exactly one v2 header
+    (`read_exact`, so no RDP bytes are consumed): `PROXY` command, TCP over
+    IPv4/IPv6 only, body capped at 512 bytes, unknown TLVs skipped, custom TLV
+    `0xE0` = sidecar-measured RTT (u32 BE ms). In `run()`, `unwrap_proxied_peer`
+    runs at BOTH accept sites — the fresh accept (before `on_accept` and the
+    divergence-15 RTT sample) and the preemption-candidate accept (before the
+    `recently_evicted` net and the candidate's `on_accept`, so both key on the
+    real IP) — bounded by `PROXY_HEADER_TIMEOUT` (500 ms). No/invalid header on a
+    loopback peer = connection dropped before `on_accept` (fail closed: a relayed
+    client must never fall back to the loopback exemption). Non-loopback peers
+    pass through untouched. `Entry::Fresh` gained the proxied RTT
+    (`Some` = relayed); it replaces `tcp_srtt_ms` in the RTT cell (0 if the TLV is
+    absent = unknown). New `proxied_connection` flag, set per served connection,
+    makes `run_connection` withhold the multitransport offer (the sidecar relays
+    TCP only; the client couldn't reach a UDP listener) via the existing no-offer
+    reset path. The real peer also flows to `on_disconnected`.
+    **Accepted limitation:** on the preemption path the header read is awaited
+    inline, pausing polling of the live connection for up to 500 ms if a LOCAL
+    process connects and sends nothing (the sidecar writes the header right after
+    dialing, so in practice it's immediate). Local processes are inside the trust
+    boundary (docs/macos-gotchas.md, loopback IPC), so not worth a spawned
+    acceptor. Tests: `src/proxy_header_test.rs` (parser) and
+    `src/conn_test.rs::{a_proxied_connection_reports_the_real_peer_and_rtt,
+    a_loopback_connection_without_a_header_is_dropped}` (real `run()` loop). The
+    preemption-site call is not covered by its own e2e test (same helper).
+    tokio features `io-util` + `time` added explicitly to Cargo.toml (were only
+    present via feature unification).

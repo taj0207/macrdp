@@ -1139,3 +1139,132 @@ fn wheel_rotation_survives_the_pdu_round_trip_in_both_directions() {
         }
     }
 }
+
+// ---- divergence 26: PROXY v2 header from a trusted local sidecar -----------
+
+/// Records every peer `on_accept` sees.
+struct RecordingAccepts {
+    peers: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+}
+
+impl ConnectionHandler for RecordingAccepts {
+    fn on_accept(&mut self, peer: SocketAddr) -> bool {
+        self.peers.lock().unwrap().push(peer);
+        true
+    }
+}
+
+/// Start `RdpServer::run()` with `set_trust_proxy_header(true)` on a free
+/// loopback port; returns the address, the recorded peers and the RTT cell.
+async fn start_proxy_trusting_server() -> anyhow::Result<(
+    SocketAddr,
+    Arc<std::sync::Mutex<Vec<SocketAddr>>>,
+    Arc<core::sync::atomic::AtomicU32>,
+)> {
+    let probe = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let addr = probe.local_addr()?;
+    drop(probe);
+
+    let peers = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let rtt = Arc::new(core::sync::atomic::AtomicU32::new(u32::MAX));
+    let display = TestDisplay {
+        size: ServerDesktopSize {
+            width: 1024,
+            height: 768,
+        },
+    };
+    let mut server = RdpServer::builder()
+        .with_addr((Ipv4Addr::LOCALHOST, addr.port()))
+        .with_tls(server_tls_acceptor())
+        .with_input_handler(TestInput)
+        .with_display_handler(display)
+        .with_bitmap_codecs(crate::bitmap_codecs())
+        .with_connection_handler(Some(Box::new(RecordingAccepts {
+            peers: Arc::clone(&peers),
+        })))
+        .build();
+    server.set_link_rtt_handle(Arc::clone(&rtt));
+    server.set_trust_proxy_header(true);
+    tokio::task::spawn_local(async move {
+        let _ = server.run().await;
+    });
+    Ok((addr, peers, rtt))
+}
+
+/// A relayed connection is seen as the real client: `on_accept` (the auth
+/// guard's rate-limit/lockout + audit) gets the header's address instead of
+/// 127.0.0.1, and the link-RTT cell gets the sidecar's measurement instead of
+/// the ~0 ms loopback hop. The RDP handshake after the header is unaffected.
+#[tokio::test]
+async fn a_proxied_connection_reports_the_real_peer_and_rtt() -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    init_tracing();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let (addr, peers, rtt) = start_proxy_trusting_server().await?;
+
+            let mut stream = connect_with_retry(addr).await?;
+            let hdr = crate::proxy_header_test::header(
+                0x11,
+                &crate::proxy_header_test::v4_addrs(),
+                &crate::proxy_header_test::rtt_tlv(42),
+            );
+            stream.write_all(&hdr).await?;
+            let (size, _framed) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                connect_client(stream, 1024, 768),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("proxied client hung"))??;
+            assert_eq!(size, (1024, 768));
+
+            let seen = peers.lock().unwrap().clone();
+            assert_eq!(seen, vec!["100.91.122.1:50123".parse::<SocketAddr>()?]);
+            assert_eq!(rtt.load(core::sync::atomic::Ordering::Relaxed), 42);
+            anyhow::Ok(())
+        })
+        .await
+}
+
+/// Fail closed: with the flag on, a loopback connection that doesn't start with
+/// a valid header is dropped before `on_accept`, so a relayed client can never
+/// fall back to the loopback exemption. The loop keeps serving afterwards.
+#[tokio::test]
+async fn a_loopback_connection_without_a_header_is_dropped() -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt as _;
+    init_tracing();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async move {
+            let (addr, peers, _rtt) = start_proxy_trusting_server().await?;
+
+            let plain = connect_with_retry(addr).await?;
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                connect_client(plain, 1024, 768),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("headerless client hung instead of being dropped"))?;
+            assert!(res.is_err(), "a headerless loopback client must not connect");
+            assert!(peers.lock().unwrap().is_empty(), "on_accept must not run for it");
+
+            // A silent one (sends nothing) is dropped by the timeout, too.
+            let _silent = connect_with_retry(addr).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+
+            let mut ok = connect_with_retry(addr).await?;
+            ok.write_all(&crate::proxy_header_test::header(
+                0x11,
+                &crate::proxy_header_test::v4_addrs(),
+                &[],
+            ))
+            .await?;
+            tokio::time::timeout(std::time::Duration::from_secs(10), connect_client(ok, 1024, 768))
+                .await
+                .map_err(|_| anyhow::anyhow!("loop stopped serving after a bad connection"))??;
+            assert_eq!(peers.lock().unwrap().len(), 1);
+            anyhow::Ok(())
+        })
+        .await
+}

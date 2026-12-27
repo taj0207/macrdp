@@ -24,6 +24,7 @@ mod multitransport;
 mod rdcamera;
 mod rdpdr;
 mod rdpeusb;
+pub mod proxy_header;
 mod server;
 mod sound;
 

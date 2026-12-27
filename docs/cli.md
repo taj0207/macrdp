@@ -474,6 +474,21 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   when off. Loopback-only, carries no client IP/hostname.
                           #   Port MACRDP_STATS_PORT (default 40245). Config keys:
                           #   STATS_ENDPOINT, STATS_PORT. macOS-built; cross-platform.
+--trust-proxy-header      # For a LOCAL sidecar that relays clients from an overlay
+                          #   network (the planned tailnet proxy). Every loopback
+                          #   (127.0.0.1 / ::1) connection must start with a PROXY
+                          #   protocol v2 header (PROXY command, TCP over IPv4/IPv6);
+                          #   its source address replaces loopback for the auth
+                          #   guard's rate-limit/lockout and the audit log (relayed
+                          #   clients would otherwise inherit the loopback
+                          #   exemption), an optional custom TLV 0xE0 (u32 BE ms)
+                          #   replaces the ~0 ms kernel RTT for blank-recovery /
+                          #   adaptive-bitrate, and relayed connections get no UDP
+                          #   multitransport offer. A loopback connection without a
+                          #   valid header within 500 ms is DROPPED (fail closed).
+                          #   Non-loopback connections are unaffected. Default OFF;
+                          #   byte-identical accept path when off. No config key yet
+                          #   (use EXTRA_FLAGS). Vendored divergence (26).
 ```
 
 Auth hardening (env-only, **on by default**). macrdp rate-limits and briefly

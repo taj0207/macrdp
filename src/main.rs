@@ -21,6 +21,8 @@ mod clipboard_rich;
 #[cfg(test)]
 mod conn_test;
 mod cursor;
+#[cfg(test)]
+mod proxy_header_test;
 #[cfg(target_os = "macos")]
 mod file_promise;
 #[cfg(target_os = "macos")]
@@ -418,6 +420,17 @@ struct Args {
     /// writes. macOS-only concern but cross-platform code.
     #[arg(long)]
     stats_endpoint: bool,
+
+    /// Trust a PROXY protocol v2 header on loopback (127.0.0.1 / ::1)
+    /// connections, for a local sidecar that relays clients from an overlay
+    /// network (tailnet). The header's source address is used for the auth
+    /// guard's rate-limit/lockout and the audit log (instead of the loopback
+    /// exemption), its RTT TLV feeds the link-aware video logic, and relayed
+    /// connections get no UDP multitransport offer. A loopback connection
+    /// WITHOUT a valid header is dropped, so leave this off unless such a
+    /// sidecar is the only local client. Default off.
+    #[arg(long)]
+    trust_proxy_header: bool,
 
     /// Serve the display as H.264 video over the EGFX virtual channel
     /// (MS-RDPEGFX, AVC420) instead of legacy RemoteFx/QOI BitmapUpdates.
@@ -3475,6 +3488,7 @@ async fn async_main() -> Result<()> {
     // connection (divergence 15) into this cell; the H.264 pipeline reads it
     // for link-aware blank-recovery gating + adaptive-bitrate seeding.
     server.set_link_rtt_handle(link_rtt_ms.clone());
+    server.set_trust_proxy_header(args.trust_proxy_header);
 
     // Client-resolution auto-adopt: the vendored acceptor reads the desktop
     // size the client requests in its GCC Client Core Data and negotiates

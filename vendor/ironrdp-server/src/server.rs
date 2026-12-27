@@ -92,6 +92,42 @@ const CANDIDATE_NEGOTIATION_TIMEOUT: Duration = Duration::from_secs(10);
 /// and simply reconnects; holding the whole listener for it is the worse trade.
 const CANDIDATE_HANDOFF_GRACE: Duration = Duration::from_millis(750);
 
+/// (vendored, divergence 26) How long a loopback connection may take to deliver
+/// its PROXY v2 header under `set_trust_proxy_header`. The sender is the local
+/// sidecar, which writes it right after connecting, so this only bounds a
+/// misbehaving local process. Short on purpose: on the preemption path the read
+/// is awaited inline, which pauses polling of the live connection meanwhile.
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// (vendored, divergence 26) Under `set_trust_proxy_header`, replace a loopback
+/// peer with the real client the sidecar relayed. Returns the real peer and the
+/// RTT the sidecar measured (0 = unknown), or `None` when the connection must be
+/// dropped (no/invalid header: fail closed, so a relayed client can never pass
+/// as loopback). Non-loopback peers pass through untouched with no RTT override.
+async fn unwrap_proxied_peer(
+    trust_proxy_header: bool,
+    stream: &mut TcpStream,
+    peer: SocketAddr,
+) -> Option<(SocketAddr, Option<u32>)> {
+    if !trust_proxy_header || !peer.ip().is_loopback() {
+        return Some((peer, None));
+    }
+    match tokio::time::timeout(PROXY_HEADER_TIMEOUT, crate::proxy_header::read(stream)).await {
+        Ok(Ok(info)) => {
+            debug!(?peer, real_peer = ?info.src, rtt_ms = ?info.rtt_ms, "PROXY v2 header accepted");
+            Some((info.src, Some(info.rtt_ms.unwrap_or(0))))
+        }
+        Ok(Err(error)) => {
+            warn!(?peer, %error, "dropping loopback connection without a valid PROXY v2 header");
+            None
+        }
+        Err(_) => {
+            warn!(?peer, "dropping loopback connection: no PROXY v2 header within the timeout");
+            None
+        }
+    }
+}
+
 /// (vendored, divergence 22) What resolved first while a session was live: the
 /// session itself ending, a new inbound connection, or the verdict on a
 /// previously accepted candidate. The `select!` yields one of these and does
@@ -562,6 +598,12 @@ pub struct RdpServer {
     /// adaptive-bitrate seeding in `h264.rs`) hold a clone. 0 = unknown /
     /// unsupported platform; a sub-millisecond LAN RTT stores as 1.
     link_rtt_ms: Option<Arc<AtomicU32>>,
+    /// (vendored, divergence 26) Read a PROXY v2 header from every loopback
+    /// connection and use its source address/RTT instead of the socket's.
+    trust_proxy_header: bool,
+    /// (vendored, divergence 26) The connection being served arrived through the
+    /// proxy: its client can't reach a UDP transport, so no multitransport offer.
+    proxied_connection: bool,
     /// (vendored, extends divergence 12) The cookie registered for the CURRENT
     /// connection's multitransport offer, so the post-connection reset can
     /// evict it from the registry no matter how the connection ended. Without
@@ -1240,6 +1282,8 @@ impl RdpServer {
             display_suppressed: Arc::new(AtomicBool::new(false)),
             keyboard_layout: None,
             link_rtt_ms: None,
+            trust_proxy_header: false,
+            proxied_connection: false,
             #[cfg(feature = "multitransport")]
             current_offer_cookie: None,
             auto_reconnect_cookie: None,
@@ -1372,6 +1416,16 @@ impl RdpServer {
     /// 0 = unknown. Must be called before any client connects.
     pub fn set_link_rtt_handle(&mut self, handle: Arc<AtomicU32>) {
         self.link_rtt_ms = Some(handle);
+    }
+
+    /// (vendored, divergence 26) Trust a PROXY protocol v2 header on loopback
+    /// connections (a local sidecar relaying clients from an overlay network):
+    /// the header's source address replaces `127.0.0.1` for `on_accept` /
+    /// `on_disconnected`, its RTT TLV replaces the kernel sample, and the
+    /// connection gets no UDP multitransport offer. A loopback connection
+    /// without a valid header is dropped. Off by default.
+    pub fn set_trust_proxy_header(&mut self, trust: bool) {
+        self.trust_proxy_header = trust;
     }
 
     /// (vendored) Install a UDP-multitransport provider (MS-RDPEMT). When set,
@@ -1685,8 +1739,12 @@ impl RdpServer {
         let mt_rtt_gated = {
             let max = multitransport_offer_max_rtt_ms();
             let rtt = self.link_rtt_ms.as_ref().map_or(0, |c| c.load(Ordering::Relaxed));
-            let gated = max > 0 && rtt >= max && self.multitransport.is_some();
-            if gated && !mt_suppressed {
+            let proxied = self.proxied_connection && self.multitransport.is_some();
+            if proxied {
+                tracing::info!("multitransport offer WITHHELD (connection relayed through the proxy) — plain TCP");
+            }
+            let gated = proxied || (max > 0 && rtt >= max && self.multitransport.is_some());
+            if gated && !mt_suppressed && !proxied {
                 tracing::info!(
                     link_rtt_ms = rtt,
                     max_rtt_ms = max,
@@ -1878,7 +1936,9 @@ impl RdpServer {
             // race below; boxing the large variants would add an allocation per accept.
             #[allow(clippy::large_enum_variant)]
             enum Entry {
-                Fresh(TcpStream, SocketAddr),
+                /// The `Option<u32>` is the proxy-supplied RTT (divergence 26):
+                /// `Some` = relayed by the trusted sidecar.
+                Fresh(TcpStream, SocketAddr, Option<u32>),
                 Negotiated(NegotiatedCandidate, SocketAddr),
             }
 
@@ -1923,12 +1983,18 @@ impl RdpServer {
                         },
                         else => break,
                     };
-                    Entry::Fresh(stream, peer)
+                    let mut stream = stream;
+                    let Some((peer, proxied_rtt)) =
+                        unwrap_proxied_peer(self.trust_proxy_header, &mut stream, peer).await
+                    else {
+                        continue;
+                    };
+                    Entry::Fresh(stream, peer, proxied_rtt)
                 }
             };
 
             let peer = match &entry {
-                Entry::Fresh(_, peer) | Entry::Negotiated(_, peer) => *peer,
+                Entry::Fresh(_, peer, _) | Entry::Negotiated(_, peer) => *peer,
             };
             debug!(?peer, "Received connection");
 
@@ -1949,7 +2015,7 @@ impl RdpServer {
 
             if !accepted {
                 debug!(?peer, "Connection rejected by handler");
-                if let Entry::Fresh(stream, _) = entry {
+                if let Entry::Fresh(stream, ..) = entry {
                     drop(stream);
                 }
             } else {
@@ -1970,10 +2036,13 @@ impl RdpServer {
                 // connection's RTT-dependent behavior (blank-recovery gating,
                 // adaptive-bitrate seeding) falls back to whatever was last
                 // observed rather than a fresh sample.
-                if let Entry::Fresh(stream, _) = &entry
+                self.proxied_connection = matches!(entry, Entry::Fresh(_, _, Some(_)));
+                if let Entry::Fresh(stream, _, proxied_rtt) = &entry
                     && let Some(cell) = &self.link_rtt_ms
                 {
-                    let rtt = tcp_srtt_ms(stream).unwrap_or(0);
+                    // Divergence 26: a relayed connection's kernel RTT is the
+                    // ~0 ms loopback hop; the sidecar's measurement is the link.
+                    let rtt = proxied_rtt.unwrap_or_else(|| tcp_srtt_ms(stream).unwrap_or(0));
                     cell.store(rtt, Ordering::Relaxed);
                     debug!(?peer, rtt_ms = rtt, "sampled TCP link RTT at accept");
                 }
@@ -2013,10 +2082,11 @@ impl RdpServer {
                 // Likewise moved out of `self` for the race, and written back
                 // after it (the loop below both reads and re-arms it).
                 let mut recently_evicted = self.recently_evicted.take();
+                let trust_proxy_header = self.trust_proxy_header;
 
                 let outcome = {
                     let mut conn: core::pin::Pin<Box<dyn Future<Output = Result<()>> + '_>> = match entry {
-                        Entry::Fresh(stream, _) => Box::pin(self.run_connection(stream)),
+                        Entry::Fresh(stream, ..) => Box::pin(self.run_connection(stream)),
                         Entry::Negotiated(candidate, _) => Box::pin(self.serve_negotiated(candidate)),
                     };
                     let mut probe: core::pin::Pin<Box<dyn Future<Output = Option<NegotiatedCandidate>>>> =
@@ -2068,7 +2138,17 @@ impl RdpServer {
                                 }
                                 break (res, None);
                             }
-                            PreemptRace::Accepted(Ok((next_stream, next_peer))) => {
+                            PreemptRace::Accepted(Ok((mut next_stream, next_peer))) => {
+                                // Divergence 26: resolve the real peer first, so
+                                // the anti-storm net and `on_accept` key on it.
+                                // Awaited inline (bounded by
+                                // `PROXY_HEADER_TIMEOUT`); the candidate's RTT is
+                                // unused — candidates never sample it.
+                                let Some((next_peer, _)) =
+                                    unwrap_proxied_peer(trust_proxy_header, &mut next_stream, next_peer).await
+                                else {
+                                    continue;
+                                };
                                 // Gate the candidate through `on_accept`
                                 // (the AuthGuardHandler's per-source-IP
                                 // rate-limit/lockout) BEFORE it's allowed to
