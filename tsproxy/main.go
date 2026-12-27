@@ -21,6 +21,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -68,17 +69,22 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if p, err := strconv.Atoi(os.Getenv("MACRDP_TAILNET_PARENT")); err == nil {
+		go exitWithParent(p)
+	}
+
 	log.Printf("joining the tailnet as %q (state in %s)", *hostname, *stateDir)
+	lc, err := srv.LocalClient() // starts the node without waiting for login
+	if err != nil {
+		log.Fatalf("local client: %v", err)
+	}
+	go writeStatusLoop(ctx, lc, filepath.Join(*stateDir, "status.json"), *port)
 	status, err := srv.Up(ctx)
 	if err != nil {
 		log.Fatalf("tailnet up: %v", err)
 	}
 	log.Printf("on the tailnet: %v", status.TailscaleIPs)
 
-	lc, err := srv.LocalClient()
-	if err != nil {
-		log.Fatalf("local client: %v", err)
-	}
 	ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", *port))
 	if err != nil {
 		log.Fatalf("listen on tailnet :%d: %v", *port, err)

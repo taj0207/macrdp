@@ -260,6 +260,10 @@ private struct ConnectionTab: View {
                 }
                 Text("Off = loopback only (127.0.0.1), reachable from this Mac only.")
                     .font(.caption).foregroundColor(.secondary)
+                Toggle("Reachable over a tailnet (Tailscale / Headscale)", isOn: model.boolBinding("TAILNET"))
+                Text("Joins your tailnet as its own device so clients reach this Mac through NAT on "
+                    + "port 3389, with no VPN app. Sign in from the menu bar after restarting.")
+                    .font(.caption).foregroundColor(.secondary)
             }
             Section("Account") {
                 Button(model.controller.hasKeychainPassword()

@@ -183,6 +183,24 @@ else
     echo "==> WARNING: macrdpshield not found; --shield-primary will REFUSE to start (unset SKIP_BUILD?)" >&2
 fi
 
+# 2f. Embed the tailnet sidecar (--tailnet / TAILNET=1). A Go executable built
+#     from tsproxy/; macrdp spawns it from Contents/Resources/macrdp-tailnet
+#     (see src/tailnet.rs), signed with the same identity before the bundle seal.
+#     Needs Go (brew install go); without it the app is built without the sidecar.
+if [ "${SKIP_BUILD:-0}" != "1" ] && command -v go >/dev/null; then
+    echo "==> go build (macrdp-tailnet)"
+    ( cd "$REPO_ROOT/tsproxy" && go build -trimpath -ldflags="-s -w" -o tsproxy . )
+fi
+TAILNET_BIN="$REPO_ROOT/tsproxy/tsproxy"
+if [ -f "$TAILNET_BIN" ]; then
+    cp "$TAILNET_BIN" "$STAGE/Contents/Resources/macrdp-tailnet"
+    chmod +x "$STAGE/Contents/Resources/macrdp-tailnet"
+    codesign --force --options runtime $TS -s "$IDENTITY" "$STAGE/Contents/Resources/macrdp-tailnet"
+    echo "==> embedded macrdp-tailnet (tailnet sidecar)"
+else
+    echo "==> WARNING: macrdp-tailnet not built (no Go?); TAILNET=1 will REFUSE to start" >&2
+fi
+
 # 3. Sign the Mach-O executable, then the bundle (which seals Info.plist + the
 #    Resources, including the app icon + the embedded IFD bundle).
 # Embed the provisioning profile (if any) BEFORE the bundle sign so it's sealed in.

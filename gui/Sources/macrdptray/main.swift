@@ -119,7 +119,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let line = raw.replacingOccurrences(
                 of: "\u{1b}\\[[0-9;]*m", with: "", options: .regularExpression)
             if line.contains("authentication failed") { return "Login failed — check the account password" }
-            if line.contains("Address already in use") { return "Port in use — another server is bound to :3390" }
+            if line.contains("Address already in use") { return "Port in use — another server is bound to macrdp's port" }
             if line.contains("panicked") { return "Server crashed — see Open Logs" }
         }
         return nil
@@ -148,6 +148,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             e.isEnabled = false
             menu.addItem(e)
         }
+        if let t = tailnetItem(running: st.pid != nil) { menu.addItem(t) }
         menu.addItem(.separator())
 
         // Show the tabbed Settings window (where all the config options now live).
@@ -166,6 +167,46 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         menu.addItem(item("Quit Controller", #selector(quit)))
     }
+
+    // MARK: - Tailnet (TAILNET=1)
+
+    var tailnetStatusURL: URL {
+        home.appendingPathComponent("Library/Application Support/macrdp/tsnet/status.json")
+    }
+    var tailnetAuthURL: String?
+
+    /// One line for the tailnet sidecar, from the status.json it writes; nil when
+    /// TAILNET is off. While login is needed it's a button that opens the login page.
+    func tailnetItem(running: Bool) -> NSMenuItem? {
+        guard readConfig()["TAILNET"] == "1" else { return nil }
+        tailnetAuthURL = nil
+        var title = "Tailnet: starting…"
+        if !running {
+            title = "Tailnet: off (macrdp stopped)"
+        } else if let data = try? Data(contentsOf: tailnetStatusURL),
+                  let j = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let pid = j["pid"] as? Int32, kill(pid, 0) == 0 {
+            let state = j["state"] as? String ?? ""
+            let ip = (j["ips"] as? [String])?.first ?? ""
+            let name = j["dns_name"] as? String ?? ""
+            if state == "Running" {
+                title = "Tailnet: \(name.isEmpty ? ip : name) (\(ip))"
+            } else if state == "NeedsLogin", let url = j["auth_url"] as? String, !url.isEmpty {
+                tailnetAuthURL = url
+                let i = item("Tailnet: sign in to connect…", #selector(openTailnetLogin))
+                return i
+            } else if state == "NeedsMachineAuth" {
+                title = "Tailnet: waiting for admin approval"
+            } else if !state.isEmpty {
+                title = "Tailnet: \(state)"
+            }
+        }
+        let i = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        i.isEnabled = false
+        return i
+    }
+
+    @objc func openTailnetLogin() { if let u = tailnetAuthURL { openURL(u) } }
 
     func item(_ title: String, _ sel: Selector) -> NSMenuItem {
         let i = NSMenuItem(title: title, action: sel, keyEquivalent: "")

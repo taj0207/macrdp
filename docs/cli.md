@@ -475,7 +475,7 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   Port MACRDP_STATS_PORT (default 40245). Config keys:
                           #   STATS_ENDPOINT, STATS_PORT. macOS-built; cross-platform.
 --trust-proxy-header      # For a LOCAL sidecar that relays clients from an overlay
-                          #   network (the planned tailnet proxy). Every loopback
+                          #   network (the tailnet sidecar, --tailnet). Every loopback
                           #   (127.0.0.1 / ::1) connection must start with a PROXY
                           #   protocol v2 header (PROXY command, TCP over IPv4/IPv6);
                           #   its source address replaces loopback for the auth
@@ -487,8 +487,28 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   multitransport offer. A loopback connection without a
                           #   valid header within 500 ms is DROPPED (fail closed).
                           #   Non-loopback connections are unaffected. Default OFF;
-                          #   byte-identical accept path when off. No config key yet
-                          #   (use EXTRA_FLAGS). Vendored divergence (26).
+                          #   byte-identical accept path when off. No config key of
+                          #   its own (TAILNET=1 implies it; else EXTRA_FLAGS).
+                          #   Vendored divergence (26).
+--tailnet                 # Join a tailnet (Tailscale or Headscale) through the
+                          #   bundled macrdp-tailnet sidecar (Go/tsnet, built from
+                          #   tsproxy/, Contents/Resources/macrdp-tailnet): clients
+                          #   reach this Mac through NAT on the sidecar's own tailnet
+                          #   IP, port 3389, with no system VPN / Tailscale app.
+                          #   Implies --trust-proxy-header. macrdp starts the sidecar,
+                          #   restarts it with backoff (2 s doubling to 60 s), folds
+                          #   its log into ours (target macrdp::tailnet, incl. the
+                          #   first-run login URL), and the sidecar exits when macrdp
+                          #   does. State + status.json (read by the menu bar, which
+                          #   shows a sign-in button) live in
+                          #   ~/Library/Application Support/macrdp/tsnet. --bind must
+                          #   be loopback or a wildcard (it dials 127.0.0.1/::1 at the
+                          #   bind port); a missing helper is a startup error.
+                          #   Override the helper with MACRDP_TAILNET_HELPER; TS_AUTHKEY
+                          #   (env) logs in unattended. Config key: TAILNET. Default OFF.
+--tailnet-control-url URL # Coordination server for --tailnet (empty = Tailscale;
+                          #   your Headscale URL to self-host). Config key:
+                          #   TAILNET_CONTROL_URL.
 ```
 
 Auth hardening (env-only, **on by default**). macrdp rate-limits and briefly

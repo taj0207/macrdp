@@ -42,6 +42,7 @@ mod runloop_thread;
 mod shield;
 mod stats;
 mod switcher_hud;
+mod tailnet;
 mod usb_redirect;
 mod videotoolbox;
 mod virtual_display;
@@ -431,6 +432,21 @@ struct Args {
     /// sidecar is the only local client. Default off.
     #[arg(long)]
     trust_proxy_header: bool,
+
+    /// Join a tailnet (Tailscale or Headscale) through the bundled
+    /// `macrdp-tailnet` sidecar, so clients on the tailnet reach this Mac
+    /// through NAT without a system VPN. Starts and supervises the sidecar
+    /// (tailnet port 3389, relayed to our listener over loopback) and implies
+    /// --trust-proxy-header. The first run logs a login URL (also shown in the
+    /// menu bar); login state is kept in
+    /// ~/Library/Application Support/macrdp/tsnet. Default off.
+    #[arg(long)]
+    tailnet: bool,
+
+    /// Coordination server for --tailnet: empty = Tailscale; set to your
+    /// Headscale URL to self-host.
+    #[arg(long, value_name = "URL")]
+    tailnet_control_url: Option<String>,
 
     /// Serve the display as H.264 video over the EGFX virtual channel
     /// (MS-RDPEGFX, AVC420) instead of legacy RemoteFx/QOI BitmapUpdates.
@@ -2334,6 +2350,13 @@ fn args_from_config(path: &Path) -> Result<Args> {
     if on("APP_SWITCHER_HUD", false) {
         argv.push("--app-switcher-hud".into());
     }
+    if on("TAILNET", false) {
+        argv.push("--tailnet".into());
+    }
+    if let Some(url) = cfg.get("TAILNET_CONTROL_URL").filter(|u| !u.is_empty()) {
+        argv.push("--tailnet-control-url".into());
+        argv.push(url.clone());
+    }
     if on("RESTORE_WINDOWS_ON_DISCONNECT", false) {
         argv.push("--restore-windows-on-disconnect".into());
     }
@@ -3220,6 +3243,19 @@ async fn async_main() -> Result<()> {
         None
     };
 
+    // Tailnet sidecar: a missing helper or an unreachable bind is a startup
+    // error, since the user asked to be reachable over the tailnet.
+    if args.tailnet {
+        let target = crate::tailnet::loopback_target(args.bind)?;
+        let helper = crate::tailnet::locate_helper().ok_or_else(|| {
+            anyhow!(
+                "--tailnet needs the macrdp-tailnet helper, which was not found \
+                 (set MACRDP_TAILNET_HELPER, or build it: cd tsproxy && go build)"
+            )
+        })?;
+        crate::tailnet::spawn_supervisor(helper, target, args.tailnet_control_url.clone());
+    }
+
     #[cfg(target_os = "macos")]
     let _hud_helper = if args.app_switcher_hud {
         let did =
@@ -3488,7 +3524,7 @@ async fn async_main() -> Result<()> {
     // connection (divergence 15) into this cell; the H.264 pipeline reads it
     // for link-aware blank-recovery gating + adaptive-bitrate seeding.
     server.set_link_rtt_handle(link_rtt_ms.clone());
-    server.set_trust_proxy_header(args.trust_proxy_header);
+    server.set_trust_proxy_header(args.trust_proxy_header || args.tailnet);
 
     // Client-resolution auto-adopt: the vendored acceptor reads the desktop
     // size the client requests in its GCC Client Core Data and negotiates
@@ -3879,6 +3915,24 @@ mod config_tests {
         ));
         fs::write(&path, body).unwrap();
         path
+    }
+
+    #[test]
+    fn tailnet_keys_map_to_flags() {
+        let path = write_temp(
+            "tailnet",
+            "TAILNET=1\nTAILNET_CONTROL_URL=https://hs.example.com\n",
+        );
+        let args = args_from_config(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert!(args.tailnet);
+        assert_eq!(args.tailnet_control_url.as_deref(), Some("https://hs.example.com"));
+
+        let path = write_temp("no-tailnet", "TAILNET_CONTROL_URL=\n");
+        let args = args_from_config(&path).unwrap();
+        fs::remove_file(&path).ok();
+        assert!(!args.tailnet);
+        assert_eq!(args.tailnet_control_url, None);
     }
 
     #[test]
