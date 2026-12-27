@@ -7,7 +7,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 > matching one before working in its area. Keep each topic file self-contained and add
 > new long-form material to the matching file rather than growing this one.
 > - `@docs/macos-gotchas.md` — TCC, CGVirtualDisplay, QoS, activation (always loaded)
-> - `@docs/known-quirks.md` — hard-won client/codec/audio behavioural notes (always loaded)
+> - `docs/known-quirks.md` — hard-won client/codec/audio behavioural notes (H.264/EGFX blank
+>   recovery, audio, clipboard, RDPDR/drive, keyboard/input remap, virtual display + Dock,
+>   shield/capture/detach-primary, lock/auto-unlock, USB, camera, cursor). Loaded on demand
+>   (too big to always load): read it before touching any of those areas.
 > - `@docs/conventions.md` — conventions worth keeping when adding code (always loaded)
 > - `docs/features.md` — what works today, per-feature caveats. Read before changing or
 >   describing a feature's behaviour.
@@ -40,7 +43,5 @@ A native RDP server for macOS written in Rust on top of [`ironrdp`](https://gith
 Not a client, not a VNC bridge, not a proxy — the server terminates the RDP protocol itself and renders/feeds the local macOS session.
 
 @docs/macos-gotchas.md
-
-@docs/known-quirks.md
 
 @docs/conventions.md
