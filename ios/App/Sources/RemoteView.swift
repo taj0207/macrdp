@@ -185,11 +185,20 @@ final class RemoteSurface: UIView, UIGestureRecognizerDelegate {
         pan3.maximumNumberOfTouches = 3
         pan3.delegate = self
         addGestureRecognizer(pan3)
-        // By default recognizers hold back touches from the view. With several of them and fingers landing
-        // a few ms apart, UIKit crashes doing that (nil insert in _delayTouchesForEvent, iOS 27).
-        for g in gestureRecognizers ?? [] {
-            g.delaysTouchesBegan = false
-            g.delaysTouchesEnded = false
+    }
+
+    // Recognizers hold back touches by default. With several fingers landing a few ms apart, UIKit crashes doing
+    // that (nil insert in _delayTouchesForEvent, iOS 27). SwiftUI and the window add their own recognizers above
+    // this view, so they must be switched off too, and only once we are in the window.
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        var v: UIView? = self
+        while let cur = v {
+            for g in cur.gestureRecognizers ?? [] {
+                g.delaysTouchesBegan = false
+                g.delaysTouchesEnded = false
+            }
+            v = cur.superview
         }
     }
 
@@ -491,6 +500,10 @@ final class KeyBar: UIInputView {
         allowsSelfSizing = true
         let scroll = UIScrollView()
         scroll.showsHorizontalScrollIndicator = false
+        // Lives in the keyboard's window, outside RemoteView's superview chain, so it needs its own switch-off.
+        scroll.delaysContentTouches = false
+        scroll.panGestureRecognizer.delaysTouchesBegan = false
+        scroll.panGestureRecognizer.delaysTouchesEnded = false
         let stack = UIStackView()
         stack.spacing = 6
         stack.translatesAutoresizingMaskIntoConstraints = false
