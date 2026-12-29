@@ -45,8 +45,14 @@ Above it: sticky ⌘ ⌥ ⌃ ⇧, esc, tab, arrows and common ⌘ shortcuts.
 If the link breaks (app in the background, network change, the Mac going from its login window to the desktop) the app
 reconnects by itself for up to a minute. It does not after a failed login, or when another device takes the session over.
 
+## Which Mac it talks to
+
+macrdp's certificate is self-signed, so the app remembers each address's key at the first successful login. If another
+key shows up there later, it stops before sending anything about the account and asks. The first connection to an address
+is taken on trust: make it on a network you trust. `packaging/install-loginwindow.sh` gives the login window the same
+certificate as the desktop, so going from one to the other does not set this off.
+
 ## Not done yet
 
-- **Certificate checking**: the server's certificate is currently accepted without any check. Pin it per Mac before shipping.
 - A server reactivation (for example on resize) drops the link; the app then reconnects.
 - Copying from the Mac to the phone, audio, built-in tsnet, a list of saved Macs.

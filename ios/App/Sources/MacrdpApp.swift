@@ -19,7 +19,7 @@ struct Saved: Codable, Equatable {
 }
 
 final class AppModel: ObservableObject {
-    enum Phase: Equatable { case form, connecting, connected, reconnecting, failed(String) }
+    enum Phase: Equatable { case form, connecting, connected, reconnecting, failed(String), keyChanged(String, Saved) }
     enum Screen: String { case mirror, phone }
 
     @Published var saved: Saved
@@ -56,10 +56,12 @@ final class AppModel: ObservableObject {
             w = min(Int(max(b.width, b.height) * 1.5) & ~1, 2560)
             h = min(Int(min(b.width, b.height) * 1.5) & ~1, 1600)
         }
+        let mac = saved // the form stays editable while connecting
         let s = RdpSession(host: saved.host.trimmingCharacters(in: .whitespaces), port: UInt16(saved.port) ?? 3389,
-                           user: saved.user, password: password, width: w, height: h)
-        s.onConnected = { [weak self] _, _ in
+                           user: saved.user, password: password, width: w, height: h, knownKey: KnownMacs.key(for: mac))
+        s.onConnected = { [weak self] key in
             guard let self, self.session === s else { return }
+            KnownMacs.set(key, for: mac)
             self.phase = .connected
         }
         s.onFrame = { [weak self] in self?.surface.render() }
@@ -69,8 +71,22 @@ final class AppModel: ObservableObject {
             self.surface.session = nil
             self.lost(reason, linkBroke)
         }
+        s.onKeyChanged = { [weak self] key in
+            guard let self, self.session === s else { return }
+            self.session = nil
+            self.surface.session = nil
+            self.phase = .keyChanged(key, mac)
+        }
         session = s
         surface.session = s
+    }
+
+    /// The user says the changed Mac is theirs.
+    func trust(_ key: String, _ mac: Saved) {
+        KnownMacs.set(key, for: mac)
+        saved = mac
+        phase = .connecting
+        open()
     }
 
     /// The Mac's screen was up and the link broke (app was in the background, Wi-Fi changed, the Mac
@@ -156,6 +172,15 @@ struct ConnectForm: View {
                 if case .failed(let reason) = model.phase {
                     Section("Disconnected") { Text(reason).foregroundStyle(.red).font(.footnote) }
                 }
+                if case .keyChanged(let key, let mac) = model.phase {
+                    Section {
+                        Button("Trust It and Connect", role: .destructive) { model.trust(key, mac) }
+                    } header: {
+                        Text("This may not be your Mac")
+                    } footer: {
+                        Text("The computer at \(mac.host) is not the one you connected to before, so your password was not sent. Trust it only if you know why it changed, for example macrdp was reinstalled from scratch or this address now belongs to another Mac of yours.")
+                    }
+                }
             }
             .navigationTitle("macrdp")
         }
@@ -166,6 +191,7 @@ struct ConnectForm: View {
             let env = ProcessInfo.processInfo.environment
             if let host = env["MRC_HOST"], let user = env["MRC_USER"], let pw = env["MRC_PASSWORD"], model.phase == .form {
                 model.saved = Saved(host: host, port: env["MRC_PORT"] ?? "3389", user: user)
+                KnownMacs.set(nil, for: model.saved) // each test run is a first connection
                 model.connect(password: pw)
             }
             #endif
@@ -279,6 +305,13 @@ struct HelpSheet: View {
         }
         .presentationDetents([.medium])
     }
+}
+
+/// The key fingerprint each address showed at its first successful login.
+enum KnownMacs {
+    private static func name(_ s: Saved) -> String { "key \(s.host.trimmingCharacters(in: .whitespaces).lowercased()):\(s.port)" }
+    static func key(for s: Saved) -> String? { UserDefaults.standard.string(forKey: name(s)) }
+    static func set(_ key: String?, for s: Saved) { UserDefaults.standard.set(key, forKey: name(s)) }
 }
 
 /// Passwords live in the iOS Keychain, one per user@host.

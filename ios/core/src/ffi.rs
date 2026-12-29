@@ -34,21 +34,29 @@ pub unsafe extern "C" fn mrc_connect(
     pass: *const c_char,
     width: u16,
     height: u16,
+    known_key: *const c_char,
     cb: EventCallback,
     ctx: *mut c_void,
 ) -> *mut Session {
     let config = unsafe {
-        Config { host: str_arg(host), port, username: str_arg(user), password: str_arg(pass), width, height }
+        Config { host: str_arg(host), port, username: str_arg(user), password: str_arg(pass), width, height, known_key: (!known_key.is_null()).then(|| str_arg(known_key)) }
     };
     let ctx = Ctx(ctx);
     let on_event = move |e: Event| {
         let ctx = &ctx;
         match e {
-            Event::Connected { width, height } => cb(ctx.0, EVENT_CONNECTED, width.into(), height.into(), std::ptr::null()),
+            Event::Connected { width, height, key } => {
+                let key = CString::new(key).unwrap_or_default();
+                cb(ctx.0, EVENT_CONNECTED, width.into(), height.into(), key.as_ptr());
+            }
             Event::Frame => cb(ctx.0, EVENT_FRAME, 0, 0, std::ptr::null()),
             Event::Disconnected { reason, retry } => {
                 let msg = CString::new(reason.replace('\0', " ")).unwrap_or_default();
                 cb(ctx.0, EVENT_DISCONNECTED, retry.into(), 0, msg.as_ptr());
+            }
+            Event::KeyChanged(key) => {
+                let key = CString::new(key).unwrap_or_default();
+                cb(ctx.0, EVENT_DISCONNECTED, 2, 0, key.as_ptr());
             }
         }
     };

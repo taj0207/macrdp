@@ -18,7 +18,7 @@ fn main() -> anyhow::Result<()> {
 
     let (tx, rx) = channel();
     let session = Session::start(
-        Config { host, port, username: user, password, width: 1170, height: 2532 / 2 },
+        Config { host, port, username: user, password, width: 1170, height: 2532 / 2, known_key: None },
         Box::new(move |e| {
             let _ = tx.send(e);
         }),
@@ -30,7 +30,7 @@ fn main() -> anyhow::Result<()> {
     let mut moved = false;
     while let Ok(e) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
         match e {
-            Event::Connected { width, height } => println!("connected {width}x{height} after {:?}", start.elapsed()),
+            Event::Connected { width, height, .. } => println!("connected {width}x{height} after {:?}", start.elapsed()),
             Event::Frame => {
                 frames += 1;
                 if !moved {
@@ -38,6 +38,7 @@ fn main() -> anyhow::Result<()> {
                     session.send(Input::MouseMove { x: 100, y: 100 }); // exercise the input path
                 }
             }
+            Event::KeyChanged(_) => unreachable!("no known_key given"),
             Event::Disconnected { reason: r, .. } => {
                 println!("disconnected: {r}");
                 break;

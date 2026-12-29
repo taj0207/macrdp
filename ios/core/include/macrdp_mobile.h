@@ -8,12 +8,15 @@ typedef struct MrcSession MrcSession;
 
 enum { MRC_EVENT_CONNECTED = 1, MRC_EVENT_FRAME = 2, MRC_EVENT_DISCONNECTED = 3 };
 
-// Runs on the session thread. CONNECTED: a = width, b = height. DISCONNECTED: msg = reason,
-// a = 1 if the link broke and connecting again makes sense.
+// Runs on the session thread. CONNECTED: a = width, b = height, msg = the server's key fingerprint.
+// DISCONNECTED: msg = reason, a = 1 if the link broke and connecting again makes sense;
+// a = 2 if the server's key is not known_key, msg = its fingerprint (nothing was sent to it).
 typedef void (*mrc_event_cb)(void *ctx, int32_t kind, uint32_t a, uint32_t b, const char *msg);
 
 MrcSession *mrc_connect(const char *host, uint16_t port, const char *user, const char *pass,
-                        uint16_t width, uint16_t height, mrc_event_cb cb, void *ctx);
+                        uint16_t width, uint16_t height,
+                        const char *known_key, // NULL = first time
+                        mrc_event_cb cb, void *ctx);
 void mrc_mouse_move(MrcSession *s, uint16_t x, uint16_t y);
 void mrc_mouse_button(MrcSession *s, uint8_t button, bool down); // 0 left, 1 middle, 2 right
 void mrc_wheel(MrcSession *s, bool vertical, int16_t units);    // 120 = one notch, + = up

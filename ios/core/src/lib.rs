@@ -36,15 +36,39 @@ pub struct Config {
     /// Desktop size to ask for. macrdp serves the size the client requests.
     pub width: u16,
     pub height: u16,
+    /// Fingerprint of the Mac's key from an earlier login ([`Event::Connected`]). A server with
+    /// another key is refused before anything about the account is sent. `None` = not known yet.
+    pub known_key: Option<String>,
 }
 
 pub enum Event {
-    Connected { width: u16, height: u16 },
+    /// Logged in. `key`: the server's fingerprint, to remember for next time.
+    Connected { width: u16, height: u16, key: String },
     /// The shared frame changed; copy it out with [`Session::copy_frame`].
     Frame,
     /// `retry`: the link broke (server restart, network change), so connecting again makes
     /// sense. False after a login failure or an orderly end such as another client taking over.
     Disconnected { reason: String, retry: bool },
+    /// Ended like `Disconnected`: the server's key is not `known_key`. Holds the new fingerprint.
+    KeyChanged(String),
+}
+
+/// The server is not the one we know.
+#[derive(Debug)]
+struct WrongKey(String);
+
+impl std::fmt::Display for WrongKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server's key changed")
+    }
+}
+
+impl std::error::Error for WrongKey {}
+
+fn check_key(found: &[u8], known: Option<&str>) -> Result<String, WrongKey> {
+    use sha2::Digest as _;
+    let found: String = sha2::Sha256::digest(found).iter().map(|b| format!("{b:02x}")).collect();
+    if known.is_some_and(|k| k != found) { Err(WrongKey(found)) } else { Ok(found) }
 }
 
 /// Marks errors from the login phase, which must not be retried automatically.
@@ -121,11 +145,13 @@ impl Session {
         std::thread::Builder::new()
             .name("rdp-session".into())
             .spawn(move || {
-                let (reason, retry) = match run(config, rx, shared, &on_event) {
-                    Ok(reason) => (reason, false),
-                    Err(e) => (format!("{e:#}"), should_retry(&e)),
-                };
-                on_event(Event::Disconnected { reason, retry });
+                on_event(match run(config, rx, shared, &on_event) {
+                    Ok(reason) => Event::Disconnected { reason, retry: false },
+                    Err(e) => match e.downcast::<WrongKey>() {
+                        Ok(WrongKey(found)) => Event::KeyChanged(found),
+                        Err(e) => Event::Disconnected { reason: format!("{e:#}"), retry: should_retry(&e) },
+                    },
+                });
             })
             .expect("spawn rdp-session thread");
         Self { input, frame }
@@ -234,6 +260,7 @@ fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_even
     let mut framed = ironrdp_blocking::Framed::new(tcp);
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).context("RDP negotiation")?;
     let (tls, server_key) = tls_upgrade(framed.into_inner_no_leftover(), &config.host)?;
+    let key = check_key(&server_key, config.known_key.as_deref())?; // before CredSSP sends anything
     let upgraded = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
     let mut framed = ironrdp_blocking::Framed::new(tls);
     let result = ironrdp_blocking::connect_finalize(
@@ -254,7 +281,7 @@ fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_even
             f.resize(w, h);
         }
     }
-    on_event(Event::Connected { width: w, height: h });
+    on_event(Event::Connected { width: w, height: h, key });
 
     // Short read timeout = how often we look at the input queue while the link is quiet.
     framed.get_inner().0.sock.set_read_timeout(Some(Duration::from_millis(8)))?;
@@ -421,8 +448,8 @@ impl sspi::network_client::NetworkClient for NoNetwork {
 fn tls_upgrade(tcp: TcpStream, host: &str) -> anyhow::Result<(Tls, Vec<u8>)> {
     #[allow(deprecated)] // ring has no post-quantum KX; fine for RDP, and it cross-compiles to iOS without cmake
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    // shortcut: trust-on-first-use is not implemented yet; every server cert is accepted
-    // (macrdp's is self-signed). Pin the cert fingerprint per saved Mac before shipping.
+    // macrdp's cert is self-signed, so there is no chain to verify; `check_key` compares its key
+    // with the remembered one instead. The handshake signature is still verified.
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()?
         .dangerous()
@@ -496,6 +523,16 @@ mod tests {
         let io = || anyhow::Error::new(std::io::Error::other("reset"));
         assert!(should_retry(&io().context("connection lost")));
         assert!(!should_retry(&io().context(LoginFailed)));
+    }
+
+    #[test]
+    fn only_the_remembered_key_is_accepted() {
+        let key = check_key(b"mac", None).unwrap();
+        assert_eq!(key.len(), 64);
+        assert!(check_key(b"mac", Some(&key)).is_ok());
+        let WrongKey(found) = check_key(b"other", Some(&key)).unwrap_err();
+        assert!(check_key(b"other", Some(&found)).is_ok());
+        assert!(check_key(b"mac", Some("")).is_err());
     }
 
     #[test]

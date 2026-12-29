@@ -42,6 +42,15 @@ final class PhoneTests: XCTestCase {
         XCUIDevice.shared.orientation = .portrait
         sleep(1)
         multiTouch(app)
+
+        app.buttons["menu"].tap()
+        app.buttons["Spotlight"].tap() // test.sh puts a different Mac at this address
+        let trust = app.buttons["Trust It and Connect"]
+        XCTAssertTrue(trust.waitForExistence(timeout: 20))
+        shot("changed")
+        sleep(2)
+        trust.tap()
+        XCTAssertTrue(keyboard.waitForExistence(timeout: 15))
     }
 
     /// Two- and three-finger slides, with fingers landing together and one after another.

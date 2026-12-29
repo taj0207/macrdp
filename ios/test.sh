@@ -10,22 +10,27 @@ mkdir -p "$OUT"; rm -rf "$OUT/result.xcresult" "$OUT/shots"; : > "$OUT/fake.log"
 echo "output: $OUT"
 
 cargo build -q --manifest-path core/Cargo.toml --example fakemac
-[ -f "$OUT/k.pem" ] || openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=fakemac -days 30 \
-    -keyout "$OUT/k.pem" -out "$OUT/c.pem" 2>/dev/null
-serve() { core/target/debug/examples/fakemac 3399 "$OUT/c.pem" "$OUT/k.pem" >> "$OUT/fake.log" 2>&1 & SERVER=$!; }
-serve
+for c in "" 2; do
+    [ -f "$OUT/k$c.pem" ] || openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=fakemac -days 30 \
+        -keyout "$OUT/k$c.pem" -out "$OUT/c$c.pem" 2>/dev/null
+done
+serve() { core/target/debug/examples/fakemac 3399 "$OUT/c$1.pem" "$OUT/k$1.pem" >> "$OUT/fake.log" 2>&1 & SERVER=$!; }
+serve ""
 (cd App && xcodegen -q)
 xcodebuild -project App/MacrdpMobile.xcodeproj -scheme MacrdpMobile -destination "platform=iOS Simulator,name=$SIM" \
     -derivedDataPath "$OUT/dd" -resultBundlePath "$OUT/result.xcresult" test </dev/null > "$OUT/xcodebuild.log" 2>&1 & TEST=$!
 trap 'kill $SERVER $TEST 2>/dev/null || true' EXIT
 
-# Mission Control (⌃↑, up = 72 extended) is the last input before the restart.
-while kill -0 $TEST 2>/dev/null; do
-    if grep -q "Pressed { code: 72, extended: true }" "$OUT/fake.log"; then
-        sleep 1; kill $SERVER; sleep 4; serve; break
-    fi
-    sleep 0.3
-done
+# Restart the server when `$1` shows up in the log: Mission Control (⌃↑, up = 72 extended) is the last
+# input before a plain restart, Spotlight (space = 57) before one with another key.
+restart_on() {
+    while kill -0 $TEST 2>/dev/null; do
+        if grep -q "$1" "$OUT/fake.log"; then sleep 1; kill $SERVER; sleep 4; serve "$2"; return; fi
+        sleep 0.3
+    done
+}
+restart_on "Pressed { code: 72, extended: true }" ""
+restart_on "Pressed { code: 57, extended: false }" 2
 STATUS=0; wait $TEST || STATUS=$?
 grep -E "error:|Test Case.*(passed|failed)" "$OUT/xcodebuild.log" | sort -u || true
 xcrun xcresulttool export attachments --path "$OUT/result.xcresult" --output-path "$OUT/shots" >/dev/null || true
@@ -39,7 +44,8 @@ want "types Chinese"    "^UnicodePressed(22909)"
 want "return"           "^Pressed { code: 28, extended: false }"
 want "backspace"        "^Pressed { code: 14, extended: false }"
 want "Mission Control"  "^Pressed { code: 72, extended: true }"
-[ "$(grep -c '^client connected' "$OUT/fake.log")" = 2 ] && echo "ok   reconnected" || { echo "FAIL reconnected"; STATUS=1; }
+# The last one is after the user trusted the new key.
+[ "$(grep -c '^client connected' "$OUT/fake.log")" = 3 ] && echo "ok   reconnected" || { echo "FAIL reconnected"; STATUS=1; }
 # Each direction is swiped three times, with fingers landing together and one after another.
 for k in "up 72" "down 80" "left 77" "right 75"; do set -- $k
     n=$(awk '/^client connected/ {n++} n == 2' "$OUT/fake.log" | grep -c "^Pressed { code: $2, extended: true }" || true)

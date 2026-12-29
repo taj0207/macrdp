@@ -4,29 +4,32 @@ import MacrdpCore
 
 /// Swift face of the Rust core (`ios/core/src/ffi.rs`). Callbacks arrive on the main queue.
 final class RdpSession {
-    var onConnected: ((Int, Int) -> Void)?
+    /// The Mac's key fingerprint, now proven by a login.
+    var onConnected: ((String) -> Void)?
     var onFrame: (() -> Void)?
     /// Reason, and whether the link merely broke (so reconnecting makes sense).
     var onDisconnected: ((String, Bool) -> Void)?
+    /// Ended because the server's key is not `knownKey`; its fingerprint.
+    var onKeyChanged: ((String) -> Void)?
 
     private var handle: OpaquePointer?
     private var framePending = false // touched on main only
     private var context: CGContext?
 
-    init(host: String, port: UInt16, user: String, password: String, width: Int, height: Int) {
+    init(host: String, port: UInt16, user: String, password: String, width: Int, height: Int, knownKey: String?) {
         // The core holds this retain until it reports DISCONNECTED.
         let ctx = Unmanaged.passRetained(self).toOpaque()
-        handle = mrc_connect(host, port, user, password, UInt16(width), UInt16(height), { ctx, kind, a, b, msg in
+        handle = mrc_connect(host, port, user, password, UInt16(width), UInt16(height), knownKey, { ctx, kind, a, _, msg in
             let me = Unmanaged<RdpSession>.fromOpaque(ctx!)
             let session = me.takeUnretainedValue()
-            let reason = msg.map { String(cString: $0) } ?? ""
+            let text = msg.map { String(cString: $0) } ?? ""
             DispatchQueue.main.async {
                 switch Int(kind) {
-                case Int(MRC_EVENT_CONNECTED): session.onConnected?(Int(a), Int(b))
+                case Int(MRC_EVENT_CONNECTED): session.onConnected?(text)
                 case Int(MRC_EVENT_FRAME): session.frameReady()
                 default:
                     session.close() // frees the core session if the server ended it
-                    session.onDisconnected?(reason, a == 1)
+                    if a == 2 { session.onKeyChanged?(text) } else { session.onDisconnected?(text, a == 1) }
                     me.release()
                 }
             }
