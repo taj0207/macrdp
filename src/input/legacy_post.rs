@@ -67,8 +67,8 @@ struct State {
     left: bool,
     right: bool,
     middle: bool,
-    /// Modifier keycodes currently held, so the FlagsChanged pair input.rs posts
-    /// (one per event source) becomes a single press/release.
+    /// Modifier keycodes currently held, so a repeated FlagsChanged doesn't
+    /// become a second press/release.
     held_mods: u128,
 }
 

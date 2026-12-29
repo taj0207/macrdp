@@ -727,9 +727,6 @@ mod macos {
 
     pub struct Inner {
         source: CGEventSource,
-        // Secondary source used *only* to mirror modifier FlagsChanged
-        // events. See `Inner::new` for why one source isn't enough.
-        source_hid: CGEventSource,
         last_x: f64,
         last_y: f64,
         left_down: bool,
@@ -807,28 +804,8 @@ mod macos {
             keyboard_layout: Option<&str>,
             klid_handle: Option<super::SharedKeyboardLayout>,
         ) -> Result<Self> {
-            // Two sources because macOS has two independent modifier-state
-            // machines and different consumers read from different ones:
-            //
-            //   CombinedSessionState backs `[NSEvent modifierFlags]` — the
-            //   query Cocoa apps use to decide "is Cmd held right now?" for
-            //   app-level shortcuts (Cmd+C, Cmd+Q, Cmd+~).
-            //
-            //   HIDSystemState backs the HID-level modifier view that the
-            //   WindowServer's *symbolic hotkey* dispatcher (Dock, Spotlight,
-            //   screenshot, Mission Control, Show Desktop) checks before
-            //   firing. Cmd+Tab is the canonical case.
-            //
-            // A flagsChanged event posted from one source does NOT update the
-            // other. So we maintain both: the session source is the canonical
-            // one used for every event, and `source_hid` exists solely to
-            // mirror modifier flagsChanged so symbolic hotkeys also see Cmd
-            // as held. Without the mirror, Cmd+Tab is a no-op; with it, both
-            // classes of shortcut work.
             let source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
                 .map_err(|_| anyhow!("CGEventSource::new(CombinedSessionState) failed"))?;
-            let source_hid = CGEventSource::new(CGEventSourceStateID::HIDSystemState)
-                .map_err(|_| anyhow!("CGEventSource::new(HIDSystemState) failed"))?;
             // Start the workspace-frontmost poller so the global MRU
             // tracks ALL focus changes (Dock clicks, app launches, etc.),
             // not just our Cmd+Tab commits. Idempotent — only one thread
@@ -854,7 +831,6 @@ mod macos {
             }
             Ok(Self {
                 source,
-                source_hid,
                 last_x: 0.0,
                 last_y: 0.0,
                 left_down: false,
@@ -1091,8 +1067,8 @@ mod macos {
             };
             self.refresh_auto_layout();
 
-            // Modifier path: update per-side state and emit FlagsChanged
-            // mirrored to both sources. We do this BEFORE any of the
+            // Modifier path: update per-side state and emit FlagsChanged.
+            // We do this BEFORE any of the
             // symbolic-hotkey logic so the held-modifier check in
             // try_symbolic_hotkey sees the just-pressed modifier.
             if ModifierState::is_modifier_vk(vk) {
@@ -1251,33 +1227,24 @@ mod macos {
             crate::input::legacy_post::post(&ev);
         }
 
-        /// Emit a FlagsChanged event for `vk` from both sources. We send
-        /// the same event twice so two different parts of macOS see the
-        /// modifier as held:
-        ///   - CombinedSessionState backs `[NSEvent modifierFlags]` —
-        ///     what Cocoa apps query for Cmd+C / Cmd+Q / Cmd+~.
-        ///   - HIDSystemState backs the modifier view that WindowServer's
-        ///     symbolic-hotkey dispatcher (Dock, Spotlight, screencapture,
-        ///     Mission Control, Show Desktop) checks before firing.
-        ///
-        /// A FlagsChanged posted from one source does NOT update the other,
-        /// so without the mirror you get either app shortcuts or symbolic
-        /// hotkeys but not both.
+        /// Emit ONE FlagsChanged event for `vk`, like a real keyboard. Posted at
+        /// the HID tap it updates both the session and the HID modifier state. A
+        /// second copy makes macOS see Ctrl released twice, and the input source
+        /// picked with Ctrl+Space jumps back one step.
         fn post_flags_changed(&self, vk: u16) {
-            let flags = self.mods.cg_flags();
-            for source in [&self.source, &self.source_hid] {
-                // `down` parameter is ignored for FlagsChanged: macOS
-                // derives press-vs-release purely from the diff between
-                // the prior flags state and the new flags carried on the
-                // event. We pass `true` for shape only.
-                let Ok(ev) = CGEvent::new_keyboard_event(source.clone(), vk, true) else {
-                    warn!(vk, "CGEvent::new_keyboard_event failed (modifier)");
-                    continue;
-                };
-                ev.set_flags(flags);
-                ev.set_type(CGEventType::FlagsChanged);
-                crate::input::legacy_post::post(&ev);
-            }
+            self.post_flags(vk, self.mods.cg_flags());
+        }
+
+        fn post_flags(&self, vk: u16, flags: CGEventFlags) {
+            // `down` is ignored for FlagsChanged: macOS derives press-vs-release
+            // from the diff between the prior flags and the ones on the event.
+            let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, true) else {
+                warn!(vk, "CGEvent::new_keyboard_event failed (modifier)");
+                return;
+            };
+            ev.set_flags(flags);
+            ev.set_type(CGEventType::FlagsChanged);
+            crate::input::legacy_post::post(&ev);
         }
 
         /// Swap Control→Command in both the public CGEventFlag bits and the
@@ -1328,7 +1295,7 @@ mod macos {
         }
 
         /// Post a curated `Ctrl+<vk>` shortcut as `Cmd+<vk>` (--map-ctrl-to-cmd).
-        /// On **down**: present Cmd-held (not Ctrl) to both modifier views via a
+        /// On **down**: present Cmd-held (not Ctrl) via a
         /// FlagsChanged carrying the swapped flags, then post the key-down with
         /// those flags — so the focused app sees a clean Cmd+key. On **up**: post
         /// the key-up with the swapped flags, then restore the real (Ctrl) state
@@ -1339,15 +1306,7 @@ mod macos {
             let swapped = self.ctrl_to_cmd_flags();
 
             if down {
-                for source in [&self.source, &self.source_hid] {
-                    let Ok(ev) = CGEvent::new_keyboard_event(source.clone(), VK_LCMD, true) else {
-                        warn!("CGEvent::new_keyboard_event failed (ctrl→cmd flags)");
-                        continue;
-                    };
-                    ev.set_flags(swapped);
-                    ev.set_type(CGEventType::FlagsChanged);
-                    crate::input::legacy_post::post(&ev);
-                }
+                self.post_flags(VK_LCMD, swapped);
             }
             if let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, down) {
                 ev.set_flags(swapped);
