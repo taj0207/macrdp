@@ -454,6 +454,11 @@ pub fn init_focus_observer() {}
 #[cfg(target_os = "macos")]
 mod scancodes;
 
+#[cfg(target_os = "macos")]
+mod legacy_post;
+#[cfg(target_os = "macos")]
+pub use legacy_post::enable as enable_login_window_input;
+
 // Re-export the gather-windows sweep so the capture path can trigger it
 // automatically after a live virtual-display re-mode (see
 // `capture.rs::sync_virtual_display`), the same routine the Ctrl+Alt+G hotkey
@@ -473,7 +478,7 @@ mod macos {
     use anyhow::{anyhow, Result};
     use core_graphics::display::CGDisplay;
     use core_graphics::event::{
-        CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGMouseButton, EventField,
+        CGEvent, CGEventFlags, CGEventType, CGMouseButton, EventField,
         ScrollEventUnit,
     };
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -1218,7 +1223,7 @@ mod macos {
                                 CGEvent::new_keyboard_event(self.source.clone(), 0, true)
                             {
                                 ev.set_string_from_utf16_unchecked(&utf16);
-                                ev.post(CGEventTapLocation::HID);
+                                crate::input::legacy_post::post_text(&ev, &utf16);
                             }
                         }
                     }
@@ -1238,7 +1243,7 @@ mod macos {
                 flags |= CGEventFlags::CGEventFlagNumericPad;
             }
             ev.set_flags(flags);
-            ev.post(CGEventTapLocation::HID);
+            crate::input::legacy_post::post(&ev);
         }
 
         /// Emit a FlagsChanged event for `vk` from both sources. We send
@@ -1266,7 +1271,7 @@ mod macos {
                 };
                 ev.set_flags(flags);
                 ev.set_type(CGEventType::FlagsChanged);
-                ev.post(CGEventTapLocation::HID);
+                crate::input::legacy_post::post(&ev);
             }
         }
 
@@ -1336,12 +1341,12 @@ mod macos {
                     };
                     ev.set_flags(swapped);
                     ev.set_type(CGEventType::FlagsChanged);
-                    ev.post(CGEventTapLocation::HID);
+                    crate::input::legacy_post::post(&ev);
                 }
             }
             if let Ok(ev) = CGEvent::new_keyboard_event(self.source.clone(), vk, down) {
                 ev.set_flags(swapped);
-                ev.post(CGEventTapLocation::HID);
+                crate::input::legacy_post::post(&ev);
             } else {
                 warn!(vk, "CGEvent::new_keyboard_event failed (ctrl→cmd key)");
             }
@@ -1520,7 +1525,7 @@ mod macos {
                 return;
             };
             ev.set_string_from_utf16_unchecked(&[c]);
-            ev.post(CGEventTapLocation::HID);
+            crate::input::legacy_post::post_text(&ev, &[c]);
         }
 
         pub fn mouse(
@@ -1618,7 +1623,7 @@ mod macos {
             // set — and so this path, which fires hundreds of times a second,
             // never evaluates the frontmost-app check itself.
             ev.set_flags(self.mouse_flags(self.left_down && self.left_click_remapped));
-            ev.post(CGEventTapLocation::HID);
+            crate::input::legacy_post::post(&ev);
         }
 
         fn button(&mut self, button: CGMouseButton, down: bool) {
@@ -1705,7 +1710,7 @@ mod macos {
             // Windows-style Ctrl+click opens a link in a new tab (Cmd+click)
             // rather than firing a secondary/context click.
             ev.set_flags(self.mouse_flags(remapped));
-            ev.post(CGEventTapLocation::HID);
+            crate::input::legacy_post::post(&ev);
 
             // On a button-down, record which app's window is under the cursor so
             // the Ctrl→Cmd suppression knows the real focus target — the only way
@@ -1748,7 +1753,7 @@ mod macos {
             // accessibility gesture — silently rewriting it to Cmd+scroll would
             // hijack a system binding.
             ev.set_flags(self.mods.cg_flags());
-            ev.post(CGEventTapLocation::HID);
+            crate::input::legacy_post::post(&ev);
         }
     }
 
@@ -3640,9 +3645,9 @@ mod macos {
                     m.set_flags(CGEventFlags::empty());
                     d.set_flags(CGEventFlags::empty());
                     u.set_flags(CGEventFlags::empty());
-                    m.post(CGEventTapLocation::HID);
-                    d.post(CGEventTapLocation::HID);
-                    u.post(CGEventTapLocation::HID);
+                    crate::input::legacy_post::post(&m);
+                    crate::input::legacy_post::post(&d);
+                    crate::input::legacy_post::post(&u);
                     debug!("ax_press_spotlight: mouse move+click posted");
                     true
                 }

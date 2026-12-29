@@ -182,6 +182,13 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   false-positive risk, raise it on a slow/lossy link.
                           #   Verified on one machine, one macOS version; rests on a
                           #   private lock-state API. macOS-only.
+--login-window            # EXPERIMENTAL (config LOGIN_WINDOW=1). Serve the login
+                          #   window from a root LoginWindow-session agent; installed by
+                          #   packaging/install-loginwindow.sh. Needs --username (the
+                          #   password comes from the System keychain). Input via the
+                          #   deprecated CGPost*Event calls (src/input/legacy_post.rs),
+                          #   the only path verified to reach the login window on
+                          #   macOS 26. macOS-only.
 --auto-unlock             # EXPERIMENTAL, opt-in (default OFF; config AUTO_UNLOCK=1).
                           #   When an RDP client reconnects while the local screen
                           #   happens to be locked — for ANY reason, not just a lock

@@ -416,6 +416,17 @@ struct Args {
     #[arg(long)]
     auto_unlock: bool,
 
+    /// EXPERIMENTAL. Serve the macOS login window instead of a logged-in
+    /// desktop: run as root from a LoginWindow-session LaunchAgent
+    /// (packaging/install-loginwindow.sh). Input goes through the deprecated
+    /// CGPost*Event calls, the only ones that reach the login window
+    /// (src/input/legacy_post.rs). Needs an explicit --username, whose password
+    /// --keychain then reads from the System keychain. When someone logs in,
+    /// launchd ends this process and the user's own macrdp takes over the port;
+    /// the client reconnects once. Config LOGIN_WINDOW=1. macOS-only.
+    #[arg(long)]
+    login_window: bool,
+
     /// Expose a loopback (127.0.0.1) read-only live-telemetry endpoint for the
     /// menu-bar controller's Status pane (bitrate/RTT/fps). Default off. No disk
     /// writes. macOS-only concern but cross-platform code.
@@ -2366,6 +2377,9 @@ fn args_from_config(path: &Path) -> Result<Args> {
     if on("AUTO_UNLOCK", false) {
         argv.push("--auto-unlock".into());
     }
+    if on("LOGIN_WINDOW", false) {
+        argv.push("--login-window".into());
+    }
     if !on("RICH_CLIPBOARD", true) {
         argv.push("--no-rich-clipboard".into());
     }
@@ -2859,6 +2873,10 @@ async fn async_main() -> Result<()> {
             prevent_sleep();
         }
         ensure_screen_recording_access();
+        if args.login_window {
+            input::enable_login_window_input();
+            info!("login-window mode: input via legacy CGPost*Event");
+        }
         if !ensure_accessibility_access() {
             warn!(
                 "Accessibility permission NOT granted. macrdp will appear in \
@@ -2927,8 +2945,8 @@ async fn async_main() -> Result<()> {
     let username = args
         .username
         .clone()
-        .or_else(|| std::env::var("USER").ok())
-        .ok_or_else(|| anyhow!("no username: pass --username or set $USER"))?;
+        .or_else(|| std::env::var("USER").ok().filter(|_| !args.login_window))
+        .ok_or_else(|| anyhow!("no username: pass --username or set $USER (--login-window needs --username)"))?;
     let password: Zeroizing<String> = if args.keychain {
         read_password_from_keychain(&username)?
     } else if let Some(p) = args.password.take() {
@@ -3392,7 +3410,8 @@ async fn async_main() -> Result<()> {
         args.keyboard_layout.clone(),
         Some(keyboard_layout_klid.clone()),
     )?;
-    let cliprdr: Box<dyn ironrdp_server::CliprdrServerFactory> = {
+    // The login window has no pasteboard server: touching it panics the task.
+    let cliprdr = (!args.login_window).then(|| -> Box<dyn ironrdp_server::CliprdrServerFactory> {
         #[cfg(target_os = "macos")]
         {
             Box::new(clipboard::MacCliprdr::new(
@@ -3404,7 +3423,7 @@ async fn async_main() -> Result<()> {
         {
             Box::new(clipboard::MacCliprdr::new())
         }
-    };
+    });
     let sound: Box<dyn ironrdp_server::SoundServerFactory> = Box::new(audio::MacRdpsnd::new(
         Some(display_suppressed.clone()),
         !args.no_mute_on_minimize,
@@ -3489,7 +3508,7 @@ async fn async_main() -> Result<()> {
         .with_hybrid(tls, spki_der)
         .with_input_handler(input_handler)
         .with_display_handler(display)
-        .with_cliprdr_factory(Some(cliprdr))
+        .with_cliprdr_factory(cliprdr)
         .with_sound_factory(Some(sound))
         .with_rdpdr_factory(rdpdr_factory)
         .with_usb_factory(usb_factory)

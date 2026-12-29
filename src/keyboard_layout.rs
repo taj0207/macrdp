@@ -53,6 +53,7 @@ mod macos {
         fn TISCreateInputSourceList(properties: *const c_void, include_all: u8) -> *const c_void;
         fn TISCopyInputSourceForLanguage(language: CFStringRef) -> TISInputSourceRef;
         fn TISCopyCurrentKeyboardLayoutInputSource() -> TISInputSourceRef;
+        fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> TISInputSourceRef;
         fn TISGetInputSourceProperty(source: TISInputSourceRef, key: CFStringRef) -> *const c_void;
         fn LMGetKbdType() -> u8;
         fn UCKeyTranslate(
@@ -150,9 +151,21 @@ mod macos {
         /// produce the right characters *on this Mac*, so the active layout is
         /// the only correct reference.
         pub fn current() -> Option<KeyboardLayout> {
+            unsafe { Self::from_copied_source(TISCopyCurrentKeyboardLayoutInputSource()) }
+        }
+
+        /// The layout macOS password fields type with: the active one, or the
+        /// last-used Latin one while an input method (Zhuyin, Cangjie, ...) is on.
+        pub fn current_ascii() -> Option<KeyboardLayout> {
+            unsafe {
+                Self::from_copied_source(TISCopyCurrentASCIICapableKeyboardLayoutInputSource())
+            }
+        }
+
+        /// Takes over the +1 reference a `TISCopy*` call returned.
+        unsafe fn from_copied_source(source: TISInputSourceRef) -> Option<KeyboardLayout> {
             let kbd_type = u32::from(unsafe { LMGetKbdType() });
             unsafe {
-                let source = TISCopyCurrentKeyboardLayoutInputSource();
                 if source.is_null() {
                     return None;
                 }

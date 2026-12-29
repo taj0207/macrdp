@@ -81,6 +81,7 @@ cc = "1"
 [target.'cfg(target_os = "macos")'.dependencies]
 core-graphics = { version = "0.24", features = ["highsierra"] }
 core-foundation = "0.10"
+foreign-types = "0.5"
 # ScreenCaptureKit bindings — verify the crate name/version against crates.io;
 # alternatives: `screencapturekit`, or direct `objc2`/`objc2-screen-capture-kit`.
 objc2 = "0.5"
