@@ -7,6 +7,8 @@ then delete; promote a parked item to *In flight* when work actually starts.
 
 ## In flight (needs an action)
 
+- [ ] **Login window: confirm automatic login on a real logout** (`6147ee8`, installed 2026-12-29). Only tested by typing into
+  a password field in a user session; the first version hung there. Log: `/Library/Logs/macrdp-loginwindow/`.
 - [ ] **Open PRs from @antonmos — review state (as of 2026-09-17).**
   - **Vendored divergence numbering (revised 2026-09-17):** #182 is held for the pin bump and will never
     land its divergence, so only two claimants remain: **#183 keeps (24)** and the **mic divergence takes
@@ -92,6 +94,9 @@ then delete; promote a parked item to *In flight* when work actually starts.
 
 ## Deferred — scoped, not started
 
+- [ ] **iOS app: H.265 between the app and macrdp** — less bandwidth than H.264; the next step if the picture path is worked
+  on. Both ends need it; other clients stay on H.264. Details: `ios/README.md`, "Not done yet".
+- [ ] **iOS app: Windows hosts show a garbled picture** — not planned for now, after H.265 if ever. Details: same place.
 - [ ] **Microphone / audio-input redirection (MS-RDPEAI, the `AUDIO_INPUT` DVC) — present the CLIENT's mic as a macOS input device.**
   Scoped 2026-07-27, prompted by the A4Tech FHD webcam (`09da:2692`) having a built-in mic:
   none of the three existing channels can carry it — **USB redirection** can't (USB audio streams over

@@ -56,3 +56,8 @@ certificate as the desktop, so going from one to the other does not set this off
 
 - A server reactivation (for example on resize) drops the link; the app then reconnects.
 - Copying from the Mac to the phone, audio, built-in tsnet, a list of saved Macs.
+- H.265 between this app and macrdp, to use less bandwidth than today's H.264 (AVC420). Next in line if the picture path is
+  worked on; both ends need it, and other RDP clients would stay on H.264. The saving is not measured yet.
+- Windows hosts: they connect, but the picture is garbled. Not planned for now. From reading the code (not tested), the
+  ironrdp EGFX client drops AVC444 and progressive RemoteFX, and decodes ClearCodec and Planar without drawing them. A fix
+  needs at least ClearCodec/Planar drawn, AVC444's base picture shown, and "Prioritize H.264/AVC 444" enabled on the host.
