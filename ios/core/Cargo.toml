@@ -1,0 +1,33 @@
+[package]
+name = "macrdp-mobile-core"
+version = "0.1.0"
+edition = "2024"
+description = "RDP client core for the macrdp iOS app: connection, EGFX/H.264 (VideoToolbox), input. Exposes a C API to Swift."
+license = "MIT OR Apache-2.0"
+publish = false
+
+# Standalone package, not part of the macrdp server build.
+[workspace]
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+tracing = "0.1"
+ironrdp = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7", features = ["connector", "session", "graphics", "input", "pdu", "dvc"] }
+ironrdp-blocking = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7" }
+ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7" }
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7" }
+sspi = "0.21"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+x509-cert = { version = "0.2", default-features = false, features = ["std"] }
+core-foundation = "0.10"
+
+[dev-dependencies]
+# examples/fakemac.rs, the server ios/test.sh drives the app against.
+ironrdp = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7", features = ["server"] }
+ironrdp-server = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7", features = ["helper"] }
+async-trait = "0.1"
+png = "0.17"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

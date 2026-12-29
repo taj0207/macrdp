@@ -1,0 +1,510 @@
+//! RDP client core for the macrdp iOS app.
+//!
+//! One blocking session thread per connection: it owns the TLS stream, the
+//! ironrdp `ActiveStage` and the EGFX channel, keeps the latest desktop picture in
+//! a shared RGBA [`Frame`], and polls an input queue between reads. The UI (Swift,
+//! via `ffi.rs`) only copies frames out and pushes input in.
+
+use std::io::Write as _;
+use std::net::{TcpStream, ToSocketAddrs as _};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context as _, bail};
+use ironrdp::connector::{self, ConnectionResult, Credentials};
+use ironrdp::dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
+use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp::pdu::PduResult;
+use ironrdp::pdu::gcc::{ConnectionType, KeyboardType};
+use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::session::image::DecodedImage;
+use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+mod vt;
+#[cfg(any(target_os = "ios", target_os = "macos"))]
+pub mod ffi;
+
+pub struct Config {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    /// Desktop size to ask for. macrdp serves the size the client requests.
+    pub width: u16,
+    pub height: u16,
+}
+
+pub enum Event {
+    Connected { width: u16, height: u16 },
+    /// The shared frame changed; copy it out with [`Session::copy_frame`].
+    Frame,
+    /// `retry`: the link broke (server restart, network change), so connecting again makes
+    /// sense. False after a login failure or an orderly end such as another client taking over.
+    Disconnected { reason: String, retry: bool },
+}
+
+/// Marks errors from the login phase, which must not be retried automatically.
+#[derive(Debug)]
+struct LoginFailed;
+
+impl std::fmt::Display for LoginFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("login (check user name and password)")
+    }
+}
+
+pub enum Input {
+    MouseMove { x: u16, y: u16 },
+    MouseButton { button: MouseButton, down: bool },
+    /// Positive = away from the user (scroll up), in wheel units (120 = one notch).
+    Wheel { vertical: bool, units: i16 },
+    /// PC/AT set-1 scancode; `0xE0xx` marks an extended key.
+    Key { scancode: u16, down: bool },
+    Unicode { ch: char, down: bool },
+    Close,
+}
+
+#[derive(Default)]
+pub struct Frame {
+    pub width: u16,
+    pub height: u16,
+    pub rgba: Vec<u8>,
+    pub seq: u64,
+}
+
+impl Frame {
+    fn resize(&mut self, width: u16, height: u16) {
+        self.width = width;
+        self.height = height;
+        self.rgba = vec![0; usize::from(width) * usize::from(height) * 4];
+        self.seq += 1;
+    }
+
+    /// Copy a `w`×`h` RGBA block (rows of `src_stride` bytes) to (`x`,`y`), clipped.
+    fn blit(&mut self, x: u16, y: u16, w: u16, h: u16, src: &[u8], src_stride: usize) {
+        let (fw, fh) = (usize::from(self.width), usize::from(self.height));
+        let (x, y) = (usize::from(x), usize::from(y));
+        if x >= fw || y >= fh {
+            return;
+        }
+        let w = usize::from(w).min(fw - x);
+        let h = usize::from(h).min(fh - y);
+        for row in 0..h {
+            let Some(s) = src.get(row * src_stride..row * src_stride + w * 4) else { return };
+            let d = ((y + row) * fw + x) * 4;
+            self.rgba[d..d + w * 4].copy_from_slice(s);
+        }
+        self.seq += 1;
+    }
+}
+
+fn should_retry(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<LoginFailed>().is_none()
+}
+
+pub type EventFn = Box<dyn Fn(Event) + Send + 'static>;
+
+pub struct Session {
+    input: Sender<Input>,
+    frame: Arc<Mutex<Frame>>,
+}
+
+impl Session {
+    pub fn start(config: Config, on_event: EventFn) -> Self {
+        let (input, rx) = channel();
+        let frame = Arc::new(Mutex::new(Frame::default()));
+        let shared = Arc::clone(&frame);
+        std::thread::Builder::new()
+            .name("rdp-session".into())
+            .spawn(move || {
+                let (reason, retry) = match run(config, rx, shared, &on_event) {
+                    Ok(reason) => (reason, false),
+                    Err(e) => (format!("{e:#}"), should_retry(&e)),
+                };
+                on_event(Event::Disconnected { reason, retry });
+            })
+            .expect("spawn rdp-session thread");
+        Self { input, frame }
+    }
+
+    pub fn send(&self, input: Input) {
+        let _ = self.input.send(input);
+    }
+
+    /// Run `f` on the current frame (RGBA, `width*height*4`), under the frame lock.
+    pub fn with_frame<R>(&self, f: impl FnOnce(&Frame) -> R) -> R {
+        f(&self.frame.lock().unwrap())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = self.input.send(Input::Close);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// EGFX: wrap the ironrdp client so we can drain its composited output after
+// every PDU (ActiveStage only hands out `&` access to a DVC once it is attached).
+// ---------------------------------------------------------------------------
+
+struct ResetHandler(Arc<Mutex<Frame>>);
+
+impl GraphicsPipelineHandler for ResetHandler {
+    fn on_reset_graphics(&mut self, width: u32, height: u32) {
+        self.0.lock().unwrap().resize(width as u16, height as u16);
+    }
+}
+
+struct Egfx {
+    inner: GraphicsPipelineClient,
+    frame: Arc<Mutex<Frame>>,
+}
+
+ironrdp_core::impl_as_any!(Egfx);
+
+impl DvcProcessor for Egfx {
+    fn channel_name(&self) -> &str {
+        self.inner.channel_name()
+    }
+
+    fn start(&mut self, channel_id: u32) -> PduResult<Vec<DvcMessage>> {
+        self.inner.start(channel_id)
+    }
+
+    fn close(&mut self, channel_id: u32) {
+        self.inner.close(channel_id)
+    }
+
+    fn process(&mut self, channel_id: u32, payload: &[u8]) -> PduResult<Vec<DvcMessage>> {
+        // One undecodable access unit must not end the session; the next keyframe heals it.
+        let out = self.inner.process(channel_id, payload).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "EGFX PDU dropped");
+            Vec::new()
+        });
+        let updates = self.inner.drain_output();
+        if !updates.is_empty() {
+            let mut frame = self.frame.lock().unwrap();
+            for u in updates {
+                let r = u.region;
+                let w = r.right.saturating_sub(r.left);
+                frame.blit(r.left, r.top, w, r.bottom.saturating_sub(r.top), &u.data, usize::from(w) * 4);
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl DvcClientProcessor for Egfx {}
+
+fn h264_decoder() -> Option<Box<dyn ironrdp_egfx::decode::H264Decoder>> {
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    return Some(Box::new(vt::VtDecoder::new()));
+    #[cfg(not(any(target_os = "ios", target_os = "macos")))]
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Connection
+// ---------------------------------------------------------------------------
+
+type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_event: &EventFn) -> anyhow::Result<String> {
+    let addr = (config.host.as_str(), config.port)
+        .to_socket_addrs()?
+        .next()
+        .context("host not found")?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).context("TCP connect")?;
+    tcp.set_nodelay(true)?;
+    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let client_addr = tcp.local_addr()?;
+
+    let egfx = Egfx {
+        inner: GraphicsPipelineClient::new(Box::new(ResetHandler(Arc::clone(&frame))), h264_decoder()),
+        frame: Arc::clone(&frame),
+    };
+    let mut connector = connector::ClientConnector::new(connector_config(&config), client_addr)
+        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
+
+    let mut framed = ironrdp_blocking::Framed::new(tcp);
+    let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).context("RDP negotiation")?;
+    let (tls, server_key) = tls_upgrade(framed.into_inner_no_leftover(), &config.host)?;
+    let upgraded = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
+    let mut framed = ironrdp_blocking::Framed::new(tls);
+    let result = ironrdp_blocking::connect_finalize(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut NoNetwork,
+        config.host.clone().into(),
+        server_key,
+        None,
+    )
+    .context(LoginFailed)?;
+
+    let (w, h) = (result.desktop_size.width, result.desktop_size.height);
+    {
+        let mut f = frame.lock().unwrap();
+        if f.width == 0 {
+            f.resize(w, h);
+        }
+    }
+    on_event(Event::Connected { width: w, height: h });
+
+    // Short read timeout = how often we look at the input queue while the link is quiet.
+    framed.get_inner().0.sock.set_read_timeout(Some(Duration::from_millis(8)))?;
+    active_loop(result, framed, input, frame, on_event)
+}
+
+fn active_loop(
+    result: ConnectionResult,
+    mut framed: ironrdp_blocking::Framed<Tls>,
+    input: Receiver<Input>,
+    frame: Arc<Mutex<Frame>>,
+    on_event: &EventFn,
+) -> anyhow::Result<String> {
+    let mut image = DecodedImage::new(
+        ironrdp::graphics::image_processing::PixelFormat::RgbA32,
+        result.desktop_size.width,
+        result.desktop_size.height,
+    );
+    let mut stage: ActiveStage = ActiveStageBuilder {
+        static_channels: result.static_channels,
+        user_channel_id: result.user_channel_id,
+        io_channel_id: result.io_channel_id,
+        message_channel_id: result.message_channel_id,
+        share_id: result.share_id,
+        compression_type: result.compression_type,
+        enable_server_pointer: result.enable_server_pointer,
+        pointer_software_rendering: result.pointer_software_rendering,
+    }
+    .build();
+    let mut db = Database::new();
+    let mut last_seq = 0;
+
+    loop {
+        // 1. Input queued by the UI.
+        let mut ops = Vec::new();
+        for i in input.try_iter() {
+            match i {
+                Input::Close => {
+                    for out in stage.graceful_shutdown()? {
+                        if let ActiveStageOutput::ResponseFrame(f) = out {
+                            framed.write_all(&f)?;
+                        }
+                    }
+                    return Ok("closed".into());
+                }
+                other => ops.extend(to_operation(other)),
+            }
+        }
+        if !ops.is_empty() {
+            let events = db.apply(ops);
+            let outs = stage.process_fastpath_input(&mut image, &events)?;
+            if let Some(reason) = handle(outs, &mut framed, &image, &frame)? {
+                return Ok(reason);
+            }
+        }
+
+        // 2. Server traffic.
+        match framed.read_pdu() {
+            Ok((action, payload)) => {
+                let outs = stage.process(&mut image, action, &payload)?;
+                if let Some(reason) = handle(outs, &mut framed, &image, &frame)? {
+                    return Ok(reason);
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(anyhow::Error::new(e).context("connection lost")),
+        }
+
+        // 3. Tell the UI when the picture changed.
+        let seq = frame.lock().unwrap().seq;
+        if seq != last_seq {
+            last_seq = seq;
+            on_event(Event::Frame);
+        }
+    }
+}
+
+/// Act on ActiveStage outputs; `Some(reason)` ends the session.
+fn handle(
+    outs: Vec<ActiveStageOutput>,
+    framed: &mut ironrdp_blocking::Framed<Tls>,
+    image: &DecodedImage,
+    frame: &Mutex<Frame>,
+) -> anyhow::Result<Option<String>> {
+    for out in outs {
+        match out {
+            ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).context("send")?,
+            // Legacy bitmap path (before EGFX is up, or if the server never offers it).
+            ActiveStageOutput::GraphicsUpdate(r) => {
+                let stride = usize::from(image.width()) * 4;
+                let start = usize::from(r.top) * stride + usize::from(r.left) * 4;
+                let mut f = frame.lock().unwrap();
+                f.blit(r.left, r.top, r.right - r.left + 1, r.bottom - r.top + 1, &image.data()[start..], stride);
+            }
+            ActiveStageOutput::Terminate(reason) => return Ok(Some(format!("{reason}"))),
+            // shortcut: no Deactivation-Reactivation yet, so a server reactivation (resize,
+            // macrdp blank recovery) ends the session; port ironrdp-client's sequence when needed.
+            ActiveStageOutput::DeactivateAll => bail!("server requested reactivation (not supported yet)"),
+            _ => {}
+        }
+    }
+    Ok(None)
+}
+
+fn to_operation(input: Input) -> Option<Operation> {
+    Some(match input {
+        Input::MouseMove { x, y } => Operation::MouseMove(MousePosition { x, y }),
+        Input::MouseButton { button, down: true } => Operation::MouseButtonPressed(button),
+        Input::MouseButton { button, down: false } => Operation::MouseButtonReleased(button),
+        Input::Wheel { vertical, units } => Operation::WheelRotations(WheelRotations { is_vertical: vertical, rotation_units: units }),
+        Input::Key { scancode, down: true } => Operation::KeyPressed(Scancode::from_u16(scancode)),
+        Input::Key { scancode, down: false } => Operation::KeyReleased(Scancode::from_u16(scancode)),
+        Input::Unicode { ch, down: true } => Operation::UnicodeKeyPressed(ch),
+        Input::Unicode { ch, down: false } => Operation::UnicodeKeyReleased(ch),
+        Input::Close => return None,
+    })
+}
+
+fn connector_config(c: &Config) -> connector::Config {
+    connector::Config {
+        credentials: Credentials::UsernamePassword { username: c.username.clone(), password: c.password.clone() },
+        domain: None,
+        enable_tls: false,
+        enable_credssp: true,
+        keyboard_type: KeyboardType::IbmEnhanced,
+        keyboard_subtype: 0,
+        keyboard_layout: 0,
+        keyboard_functional_keys_count: 12,
+        connection_type: ConnectionType::Lan,
+        ime_file_name: String::new(),
+        dig_product_id: String::new(),
+        desktop_size: connector::DesktopSize { width: c.width, height: c.height },
+        bitmap: None,
+        client_build: 0,
+        client_name: "macrdp-mobile".to_owned(),
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
+        platform: if cfg!(target_os = "ios") { MajorPlatformType::IOS } else { MajorPlatformType::MACINTOSH },
+        enable_server_pointer: true,
+        request_data: None,
+        autologon: false,
+        enable_audio_playback: false,
+        compression_type: None,
+        pointer_software_rendering: true,
+        multitransport_flags: None,
+        performance_flags: PerformanceFlags::default(),
+        desktop_scale_factor: 0,
+        hardware_id: None,
+        license_cache: None,
+        timezone_info: TimezoneInfo::default(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+    }
+}
+
+/// CredSSP never needs a KDC for a local macOS account.
+struct NoNetwork;
+
+impl sspi::network_client::NetworkClient for NoNetwork {
+    fn send(&self, _: &sspi::NetworkRequest) -> sspi::Result<Vec<u8>> {
+        Err(sspi::Error::new(sspi::ErrorKind::NoAuthenticatingAuthority, "Kerberos is not supported"))
+    }
+}
+
+fn tls_upgrade(tcp: TcpStream, host: &str) -> anyhow::Result<(Tls, Vec<u8>)> {
+    #[allow(deprecated)] // ring has no post-quantum KX; fine for RDP, and it cross-compiles to iOS without cmake
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // shortcut: trust-on-first-use is not implemented yet; every server cert is accepted
+    // (macrdp's is self-signed). Pin the cert fingerprint per saved Mac before shipping.
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny(provider)))
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled(); // CredSSP forbids resumption
+    let name = rustls::pki_types::ServerName::try_from(host.to_owned())?;
+    let mut tls = rustls::StreamOwned::new(rustls::ClientConnection::new(Arc::new(config), name)?, tcp);
+    tls.flush()?;
+    let cert = tls.conn.peer_certificates().and_then(|c| c.first()).context("server sent no certificate")?;
+    let key = server_public_key(cert)?;
+    Ok((tls, key))
+}
+
+fn server_public_key(cert: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use x509_cert::der::Decode as _;
+    let cert = x509_cert::Certificate::from_der(cert)?;
+    Ok(cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .as_bytes()
+        .context("bad public key")?
+        .to_owned())
+}
+
+#[derive(Debug)]
+struct AcceptAny(Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &rustls::pki_types::CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &rustls::pki_types::CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(m, c, d, &self.0.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_link_failures_are_retried() {
+        let io = || anyhow::Error::new(std::io::Error::other("reset"));
+        assert!(should_retry(&io().context("connection lost")));
+        assert!(!should_retry(&io().context(LoginFailed)));
+    }
+
+    #[test]
+    fn blit_clips_to_frame() {
+        let mut f = Frame::default();
+        f.resize(4, 2);
+        let src = [7u8; 3 * 2 * 4];
+        f.blit(2, 1, 3, 2, &src, 3 * 4); // only 2x1 lands inside
+        assert_eq!(&f.rgba[(4 + 2) * 4..(4 + 4) * 4], &[7u8; 8]);
+        assert!(f.rgba[..(4 + 2) * 4].iter().all(|&b| b == 0));
+    }
+}

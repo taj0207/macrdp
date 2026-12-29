@@ -1,0 +1,52 @@
+# macrdp for iPhone / iPad
+
+A phone-friendly RDP client for connecting to macrdp. The Rust core (`core/`, built on
+ironrdp) handles the connection, H.264 decoding (VideoToolbox) and input; the SwiftUI
+app (`App/`) handles display, gestures and the keyboard.
+
+## Build
+
+```sh
+ios/build-core.sh          # Rust → build/MacrdpCore.xcframework (needs: rustup target add aarch64-apple-ios aarch64-apple-ios-sim)
+cd ios/App && xcodegen     # generate MacrdpMobile.xcodeproj (brew install xcodegen)
+open MacrdpMobile.xcodeproj
+```
+
+Before running on a real iPhone: in Xcode, under Signing, choose your Team and change the Bundle ID (currently `dev.macrdp.mobile`).
+
+Testing the core on the Mac: `MRC_PASSWORD=... cargo run --manifest-path core/Cargo.toml --example probe -- <host> 3389 <user> 5 out.png`
+
+Testing the app: `ios/test.sh` drives it in a simulator against `core/examples/fakemac.rs`, a stand-in Mac that
+logs the input it receives. It never touches your real desktop.
+
+## Using it
+
+Held upright, the Mac's screen fills the height and follows the pointer sideways; held sideways, the whole screen fits.
+The two floating buttons (drag them out of the way) open the keyboard and a menu with Mission Control, the previous
+app, Spotlight, typing the phone's clipboard, zoom and disconnect.
+
+| Gesture (trackpad mode) | Action |
+|---|---|
+| Slide one finger | Move the pointer (faster slides go further) |
+| Tap / two-finger tap | Click / right-click |
+| Touch and hold, then slide | Drag |
+| Two-finger slide | Scroll, with momentum |
+| Pinch | Zoom and move the view |
+| Three fingers up / down | Mission Control / the app's windows |
+| Three fingers left / right | Switch space |
+
+Direct touch (in the menu): tap where you want to click, slide to drag, touch and hold to right-click.
+
+The keyboard takes any iOS input method (Zhuyin, Pinyin, dictation, emoji): only finished text goes to the Mac.
+Above it: sticky ⌘ ⌥ ⌃ ⇧, esc, tab, arrows and common ⌘ shortcuts.
+
+**Screen**: "Same as the Mac" suits mirroring (`VIRTUAL_DISPLAY=0`). "Sized for this device" suits `VIRTUAL_DISPLAY=1`.
+
+If the link breaks (app in the background, network change, the Mac going from its login window to the desktop) the app
+reconnects by itself for up to a minute. It does not after a failed login, or when another device takes the session over.
+
+## Not done yet
+
+- **Certificate checking**: the server's certificate is currently accepted without any check. Pin it per Mac before shipping.
+- A server reactivation (for example on resize) drops the link; the app then reconnects.
+- Copying from the Mac to the phone, audio, built-in tsnet, a list of saved Macs.
