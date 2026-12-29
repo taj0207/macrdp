@@ -22,3 +22,8 @@ Cargo.lock.bak
 
 # Go sidecar build output (packaging/make-app.sh)
 /tsproxy/tsproxy
+
+# Build output of the login-window experiments (their build.sh)
+/spikes/**/*.app/
+/spikes/**/*.bundle/
+/spikes/**/*.o
