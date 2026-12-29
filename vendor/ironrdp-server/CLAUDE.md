@@ -2075,3 +2075,11 @@ de-vendor note before doing it: upstream defaults to `ConnectionPolicy::Queue` a
     preemption-site call is not covered by its own e2e test (same helper).
     tokio features `io-util` + `time` added explicitly to Cargo.toml (were only
     present via feature unification).
+
+(27) Horizontal wheel is a scroll, not a pointer move (NOT upstreamed; added
+    2026-12-29). **Why:** `From<MousePdu> for MouseEvent` had no `HORIZONTAL_WHEEL`
+    case, so the PDU fell through to `Move` with the PDU's position: sideways
+    scrolling did nothing, or moved the pointer if the client left that position 0,0.
+    **What:** `handler.rs` maps it to the existing `MouseEvent::Scroll { x, y: 0 }`
+    (positive = right). macrdp negates x for CGEvent in `src/input.rs`. Test:
+    `src/conn_test.rs::horizontal_wheel_scrolls_instead_of_moving_the_pointer`.

@@ -473,7 +473,7 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use super::is_remappable_shortcut;
-    use super::scancodes::{is_numeric_pad_vk, scancode_to_cgkeycode};
+    use super::scancodes::{is_arrow_vk, is_numeric_pad_vk, scancode_to_cgkeycode};
 
     use anyhow::{anyhow, Result};
     use core_graphics::display::CGDisplay;
@@ -1242,6 +1242,11 @@ mod macos {
             if is_numeric_pad_vk(vk) {
                 flags |= CGEventFlags::CGEventFlagNumericPad;
             }
+            // Arrow keys carry these two on a real keyboard, and the system shortcuts on
+            // Ctrl+arrow (Mission Control, App Exposé, switch space) only fire with Fn set.
+            if is_arrow_vk(vk) {
+                flags |= CGEventFlags::CGEventFlagNumericPad | CGEventFlags::CGEventFlagSecondaryFn;
+            }
             ev.set_flags(flags);
             crate::input::legacy_post::post(&ev);
         }
@@ -1546,7 +1551,8 @@ mod macos {
                 MouseEvent::MiddlePressed => self.button(CGMouseButton::Center, true),
                 MouseEvent::MiddleReleased => self.button(CGMouseButton::Center, false),
                 MouseEvent::VerticalScroll { value } => self.scroll(i32::from(value), 0),
-                MouseEvent::Scroll { x, y } => self.scroll(y, x),
+                // RDP counts a scroll to the right as positive, CGEvent as negative.
+                MouseEvent::Scroll { x, y } => self.scroll(y, -x),
                 MouseEvent::Button4Pressed
                 | MouseEvent::Button4Released
                 | MouseEvent::Button5Pressed

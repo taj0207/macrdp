@@ -1140,6 +1140,30 @@ fn wheel_rotation_survives_the_pdu_round_trip_in_both_directions() {
     }
 }
 
+/// Divergence 27: a sideways scroll used to arrive as a pointer move.
+#[test]
+fn horizontal_wheel_scrolls_instead_of_moving_the_pointer() {
+    use ironrdp_pdu::input::mouse::{MousePdu, PointerFlags};
+    use ironrdp_server::MouseEvent;
+
+    for units in [-120_i16, 3] {
+        let mut flags = PointerFlags::HORIZONTAL_WHEEL;
+        if units < 0 {
+            flags |= PointerFlags::WHEEL_NEGATIVE;
+        }
+        let event = MouseEvent::from(MousePdu {
+            flags,
+            number_of_wheel_rotation_units: units,
+            x_position: 0,
+            y_position: 0,
+        });
+        assert!(
+            matches!(event, MouseEvent::Scroll { x, y: 0 } if x == i32::from(units)),
+            "{units} became {event:?}"
+        );
+    }
+}
+
 // ---- divergence 26: PROXY v2 header from a trusted local sidecar -----------
 
 /// Records every peer `on_accept` sees.

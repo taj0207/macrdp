@@ -166,6 +166,11 @@ pub(crate) fn is_numeric_pad_vk(vk: u16) -> bool {
     )
 }
 
+/// Left, right, down, up.
+pub(crate) fn is_arrow_vk(vk: u16) -> bool {
+    matches!(vk, 0x7B..=0x7E)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,6 +214,8 @@ mod tests {
         assert!(is_numeric_pad_vk(0x59)); // numpad 7
         assert!(is_numeric_pad_vk(0x4C)); // numpad Enter
         assert!(!is_numeric_pad_vk(0x00)); // A
+        assert!(is_arrow_vk(scancode_to_cgkeycode(0x48, true).unwrap())); // Up
+        assert!(!is_arrow_vk(scancode_to_cgkeycode(0x48, false).unwrap())); // numpad 8
         assert!(!is_numeric_pad_vk(0x24)); // Return
         assert!(!is_numeric_pad_vk(0x46)); // reserved gap in the keypad range
     }

@@ -174,6 +174,13 @@ impl From<MousePdu> for MouseEvent {
             MouseEvent::VerticalScroll {
                 value: value.number_of_wheel_rotation_units,
             }
+        } else if value.flags.contains(PointerFlags::HORIZONTAL_WHEEL) {
+            // (vendored, divergence 27) Was falling through to Move: sideways scrolling did
+            // nothing, or moved the pointer to whatever position the wheel PDU carried.
+            MouseEvent::Scroll {
+                x: i32::from(value.number_of_wheel_rotation_units),
+                y: 0,
+            }
         } else {
             MouseEvent::Move {
                 x: value.x_position,
