@@ -72,6 +72,8 @@ cat > "$TMP/config.env" <<EOF
 LOGIN_WINDOW=1
 USERNAME=$ME
 USE_KEYCHAIN=1
+# Log in with the password the RDP client gave; 0 = type it again on the login window.
+AUTO_UNLOCK=1
 BIND=$BIND
 ENABLE_H264=$(cfg ENABLE_H264)
 LOG_DIR=/Library/Logs/macrdp-loginwindow

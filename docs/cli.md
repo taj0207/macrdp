@@ -188,7 +188,11 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   password comes from the System keychain). Input via the
                           #   deprecated CGPost*Event calls (src/input/legacy_post.rs),
                           #   the only path verified to reach the login window on
-                          #   macOS 26. macOS-only.
+                          #   macOS 26. macOS-only. With --auto-unlock (the installer
+                          #   sets it) a connecting client is logged in without typing
+                          #   the password again, once per logout. So logging out while
+                          #   a client is set to reconnect logs straight back in:
+                          #   disconnect the client first.
 --auto-unlock             # EXPERIMENTAL, opt-in (default OFF; config AUTO_UNLOCK=1).
                           #   When an RDP client reconnects while the local screen
                           #   happens to be locked — for ANY reason, not just a lock

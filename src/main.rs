@@ -412,7 +412,8 @@ struct Args {
     /// machine, one macOS version, one keyboard layout; rests on typing
     /// real keycode events into a secure field, a private lock-state check,
     /// and a behavior (synthetic input reaching the lock screen) Apple could
-    /// change. See docs/known-quirks.md. macOS-only.
+    /// change. See docs/known-quirks.md. With --login-window it logs in at the
+    /// login window instead, once per logout. macOS-only.
     #[arg(long)]
     auto_unlock: bool,
 
@@ -1394,6 +1395,41 @@ fn screen_lock_delay_is_immediate() -> Option<bool> {
 /// a pending lock from an earlier disconnect stands down in favour of the
 /// latest one (which is timed from its own edge).
 static LOCK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// (--login-window --auto-unlock) Once a client is in, which took this same
+/// password, type it into the login window too. Once per process, i.e. per
+/// logout: a wrong guess about the screen must not eat into macOS's few free
+/// attempts, and after it the user can still type.
+#[cfg(target_os = "macos")]
+async fn log_in_when_connected(tracker: capture::SessionTracker, password: Arc<Zeroizing<String>>) {
+    // shortcut: assumes the password field is what's focused, true with a single
+    // account; with several, macOS shows a list first and this one try does nothing.
+    let name_field = std::process::Command::new("/usr/bin/defaults")
+        .args(["read", "/Library/Preferences/com.apple.loginwindow", "SHOWFULLNAME"])
+        .output()
+        .is_ok_and(|o| o.stdout.starts_with(b"1"));
+    if name_field {
+        warn!("the login window asks for a name first; not logging in automatically");
+        return;
+    }
+    loop {
+        while tracker.count.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            tracker.notify.notified().await;
+        }
+        // Right after a logout the login window itself needs a moment.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        if tracker.count.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+    }
+    info!("login window: logging in automatically");
+    let typed = tokio::task::spawn_blocking(move || input::submit_login_password(password.as_str())).await;
+    if matches!(typed, Ok(true)) {
+        // A successful login ends this process within a second or two.
+        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        warn!("login window: still here after typing the password; log in by hand");
+    }
+}
 
 /// Total Return-keypress SUBMISSIONS sent while trying to auto-unlock the
 /// CURRENT lock cycle — reset to 0 the moment the screen is observed
@@ -2768,7 +2804,7 @@ async fn async_main() -> Result<()> {
         ));
     }
     if (args.restore_windows_on_disconnect || args.lock_on_disconnect || args.auto_unlock)
-        && !(args.detach_primary || args.capture_primary || args.shield_primary)
+        && !(args.detach_primary || args.capture_primary || args.shield_primary || args.login_window)
     {
         warn!(
             "--restore-windows-on-disconnect / --lock-on-disconnect / \
@@ -2997,6 +3033,10 @@ async fn async_main() -> Result<()> {
     let auto_unlock = args.auto_unlock && !args.skip_auth;
     if args.auto_unlock && args.skip_auth {
         warn!("--auto-unlock has no effect under --skip-auth; ignoring");
+    }
+    #[cfg(target_os = "macos")]
+    if args.login_window && auto_unlock {
+        tokio::spawn(log_in_when_connected(session_tracker.clone(), Arc::clone(&password)));
     }
     if args.detach_primary {
         let vd_id = virtual_display
@@ -3364,7 +3404,10 @@ async fn async_main() -> Result<()> {
         cursor_scale: args.cursor_scale,
         // Only attach the tracker when the watchdog needs it. Saves
         // a useless atomic increment/decrement per session otherwise.
-        session_tracker: (args.detach_primary || args.capture_primary || args.shield_primary)
+        session_tracker: (args.detach_primary
+            || args.capture_primary
+            || args.shield_primary
+            || (args.login_window && auto_unlock))
             .then(|| session_tracker.clone()),
         #[cfg(target_os = "macos")]
         gfx: gfx.clone(),

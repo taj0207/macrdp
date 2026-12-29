@@ -17,11 +17,12 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, EventField};
 use core_graphics::geometry::CGPoint;
 use foreign_types::ForeignType;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::keyboard_layout::KeyboardLayout;
 
@@ -148,6 +149,40 @@ pub fn post_text(ev: &CGEvent, utf16: &[u16]) {
             unsafe { CGPostKeyboardEvent(ch, vk, u32::from(down)) };
         }
     }
+}
+
+/// Log in: type `password` into the login window and press Return. False, with
+/// nothing typed, if it can't be typed exactly. Blocks for about two seconds.
+///
+/// Two things learned the hard way (2026-12-29): never hold [`STATE`] here, or a
+/// call that hangs takes the client's mouse and keyboard with it; and don't ask for
+/// the Caps Lock state, `CGEventSourceFlagsState` is the likely call that hung.
+pub fn submit_password(password: &str) -> bool {
+    const A: u16 = 0x00;
+    const DELETE: u16 = 0x33;
+    const RETURN: u16 = 0x24;
+    let strokes: Option<Vec<_>> =
+        KEYS.get().and_then(|k| password.chars().map(|c| text_strokes(k, c, 0)).collect());
+    let Some(strokes) = strokes else {
+        warn!("a password character has no key on the login window's layout; not typing it");
+        return false;
+    };
+    let press = |vk| vec![(0, vk, true), (0, vk, false)];
+    let type_all = |strokes: Vec<Vec<(u16, u16, bool)>>| {
+        for (ch, vk, down) in strokes.into_iter().flatten() {
+            unsafe { CGPostKeyboardEvent(ch, vk, u32::from(down)) };
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    };
+    // The window first shows only the account's picture; a typed letter swaps in the
+    // password field, with an animation. Then clear that letter and anything else.
+    type_all(vec![press(A)]);
+    std::thread::sleep(Duration::from_secs(1));
+    info!("login window: awake, typing the password");
+    type_all(vec![press(DELETE); password.chars().count() + 4]);
+    type_all(strokes);
+    type_all(vec![press(RETURN)]);
+    true
 }
 
 /// The (char, keycode, down) sequence that types `c`: the modifiers that differ

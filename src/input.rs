@@ -457,7 +457,7 @@ mod scancodes;
 #[cfg(target_os = "macos")]
 mod legacy_post;
 #[cfg(target_os = "macos")]
-pub use legacy_post::enable as enable_login_window_input;
+pub use legacy_post::{enable as enable_login_window_input, submit_password as submit_login_password};
 
 // Re-export the gather-windows sweep so the capture path can trigger it
 // automatically after a live virtual-display re-mode (see
