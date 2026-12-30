@@ -15,11 +15,11 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 anyhow = "1"
 tracing = "0.1"
-ironrdp = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7", features = ["connector", "session", "graphics", "input", "pdu", "dvc", "rdpsnd", "cliprdr", "svc"] }
-ironrdp-blocking = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7" }
-ironrdp-egfx = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7" }
-ironrdp-core = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7" }
-sspi = "0.21"
+ironrdp = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330", features = ["connector", "session", "graphics", "input", "pdu", "dvc", "rdpsnd", "cliprdr", "svc"] }
+ironrdp-blocking = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330" }
+ironrdp-egfx = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330" }
+ironrdp-core = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330" }
+sspi = "0.23"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 sha2 = "0.11"
 x509-cert = { version = "0.2", default-features = false, features = ["std"] }
@@ -27,8 +27,9 @@ core-foundation = "0.10"
 
 [dev-dependencies]
 # examples/fakemac.rs, the server ios/test.sh drives the app against.
-ironrdp = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7", features = ["server"] }
-ironrdp-server = { git = "https://github.com/Devolutions/IronRDP.git", rev = "a5d1c682fd1f65287f6f5727bdead2aef7a2bea7", features = ["helper"] }
+ironrdp = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330", features = ["server"] }
+ironrdp-server = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330", features = ["helper"] }
 async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 png = "0.17"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

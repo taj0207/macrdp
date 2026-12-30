@@ -19,11 +19,10 @@ use ironrdp::cliprdr::pdu::{
 use ironrdp::pdu::rdp::capability_sets::BitmapCodecs;
 use ironrdp::rdpsnd::pdu::{AudioFormat, WaveFormat};
 use ironrdp::rdpsnd::server::{NegotiatedFormat, RdpsndError};
-use ironrdp_server::tokio;
-use ironrdp_server::tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::UnboundedSender;
 use ironrdp_server::{
     BitmapUpdate, Credentials, DesktopSize, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat, RdpServer,
-    CliprdrServerFactory, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, RdpsndServerHandler,
+    CliprdrServerFactory, DisplayContext, ServerResult, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, RdpsndServerHandler,
     RdpsndServerMessage, ServerEvent, ServerEventSender, SoundServerFactory, TlsIdentityCtx,
 };
 
@@ -77,7 +76,7 @@ impl RdpServerDisplay for Fake {
     async fn size(&mut self) -> DesktopSize {
         DesktopSize { width: W, height: H.load(Relaxed) }
     }
-    async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         let resized = COMMAND.compare_exchange(b'9', 0, Relaxed, Relaxed).is_ok();
         println!("{}", if resized { "client took the new size" } else { "client connected" });
         Ok(Box::new(Updates(false)))
@@ -88,7 +87,7 @@ struct Updates(bool);
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for Updates {
-    async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
         if std::mem::replace(&mut self.0, true) {
             while COMMAND.load(Relaxed) != b'9' {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -342,5 +341,5 @@ async fn main() -> anyhow::Result<()> {
         .with_cliprdr_factory(Some(Box::new(side)))
         .build();
     server.set_credentials(Some(Credentials { username: "test".into(), password: "test".into(), domain: None }));
-    server.run().await
+    Ok(server.run().await?)
 }

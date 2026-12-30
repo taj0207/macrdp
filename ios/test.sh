@@ -37,8 +37,8 @@ xcrun xcresulttool export attachments --path "$OUT/result.xcresult" --output-pat
 
 want() { if grep -q "$2" "$OUT/fake.log"; then echo "ok   $1"; else echo "FAIL $1"; STATUS=1; fi; }
 want "move"             "^Move"
-want "click"            "^LeftPressed"
-want "right-click"      "^RightPressed"
+want "click"            "^Button.*button: Left, pressed: true"
+want "right-click"      "^Button.*button: Right, pressed: true"
 want "types Latin"      "^UnicodePressed(105)"
 want "types Chinese"    "^UnicodePressed(22909)"
 want "copy on the Mac"  "^clipboard fetched: copied"
@@ -59,11 +59,8 @@ for k in "up 72" "down 80" "left 77" "right 75"; do set -- $k
     n=$(awk '/^client connected/ {n++} n == 2' "$OUT/fake.log" | grep -c "^Pressed { code: $2, extended: true }" || true)
     [ "$n" = 3 ] && echo "ok   three fingers $1" || { echo "FAIL three fingers $1: $n of 3"; STATUS=1; }
 done
-# The stand-in runs upstream ironrdp-server, which reports a sideways wheel as a move to where the
-# pointer already is (macrdp's vendored copy fixes that): a repeated move is a sideways scroll.
-n=$(awk 'BEGIN {last = "Move { x: 0, y: 0 }"} /^client connected/ {c++} c < 2 {next}
-     /^Pressed { code: (72|80),/ {v=0} /^Pressed { code: (75|77),/ {v=1}
-     /^Move/ {if ($0 == last && v) {n++; v=0} last = $0} END {print n+0}' "$OUT/fake.log")
+# A sideways two-finger slide follows each of the six sideways three-finger ones.
+n=$(awk '/^client connected/ {c++} c < 2 {next} /^Pressed { code: (72|80),/ {v=0} /^Pressed { code: (75|77),/ {v=1} /^HorizontalScroll/ && v {n++; v=0} END {print n+0}' "$OUT/fake.log")
 [ "$n" = 6 ] && echo "ok   sideways scroll" || { echo "FAIL sideways scroll: $n of 6"; STATUS=1; }
 # A vertical two-finger slide follows each of the six vertical three-finger ones.
 n=$(awk '/^client connected/ {c++} c < 2 {next} /^Pressed { code: (72|80),/ {v=1} /^Pressed { code: (75|77),/ {v=0} /^VerticalScroll/ && v {n++; v=0} END {print n+0}' "$OUT/fake.log")

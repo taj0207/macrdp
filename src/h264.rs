@@ -4838,14 +4838,14 @@ fn caps_indicate_avc(caps: &[CapabilitySet]) -> bool {
     })
 }
 
-/// A private flag in the V10.7 capability set, sent only by macrdp's phone app
+/// A private flag in the V8.1 capability set, sent only by macrdp's phone app
 /// (`HEVC` in `ios/core/src/lib.rs`): it also decodes H.265 in the AVC420 payload.
 /// RDP has no codec id for H.265; no other client sets this bit, so they stay on H.264.
 const HEVC_CAPABILITY: u32 = 0x4856_0000; // "HV"
 
 fn caps_indicate_hevc(caps: &[CapabilitySet]) -> bool {
     caps.iter().any(|cap| {
-        matches!(cap, CapabilitySet::V10_7 { flags }
+        matches!(cap, CapabilitySet::V8_1 { flags }
             if flags.bits() & 0xFFFF_0000 == HEVC_CAPABILITY)
     })
 }
@@ -5436,12 +5436,12 @@ mod tests {
 
     #[test]
     fn only_the_phone_apps_flag_selects_h265() {
-        let cap = |bits| CapabilitySet::V10_7 {
-            flags: CapabilitiesV107Flags::from_bits_retain(bits),
+        let cap = |bits| CapabilitySet::V8_1 {
+            flags: CapabilitiesV81Flags::from_bits_retain(bits),
         };
-        assert!(caps_indicate_hevc(&[cap(HEVC_CAPABILITY | 0x02)]));
-        assert!(caps_indicate_avc(&[cap(HEVC_CAPABILITY | 0x02)]));
-        for other in [0x02, 0x82, 0xE2, u32::MAX] {
+        assert!(caps_indicate_hevc(&[cap(HEVC_CAPABILITY | 0x12)]));
+        assert!(caps_indicate_avc(&[cap(HEVC_CAPABILITY | 0x12)]));
+        for other in [0x02, 0x12, u32::MAX] {
             assert!(!caps_indicate_hevc(&[cap(other)]));
         }
     }

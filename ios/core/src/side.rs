@@ -119,8 +119,8 @@ impl RdpsndClientHandler for Sound {
     fn get_formats(&self) -> &[AudioFormat] {
         &self.formats
     }
-    fn wave(&mut self, _format_no: usize, _ts: u32, data: Cow<'_, [u8]>) {
-        let _ = self.out.send(Side::Audio { aac: self.formats[0].format == WaveFormat::AAC_MS, data: data.into_owned() });
+    fn wave(&mut self, format: &AudioFormat, _ts: u32, data: Cow<'_, [u8]>) {
+        let _ = self.out.send(Side::Audio { aac: format.format == WaveFormat::AAC_MS, data: data.into_owned() });
     }
     fn set_volume(&mut self, _: VolumePdu) {}
     fn set_pitch(&mut self, _: PitchPdu) {}

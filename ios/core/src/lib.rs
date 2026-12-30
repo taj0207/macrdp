@@ -20,13 +20,13 @@ use ironrdp::connector::{self, ConnectionResult, Credentials, Sequence as _};
 use ironrdp::dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp::pdu::PduResult;
-use ironrdp::pdu::gcc::{ConnectionType, KeyboardType};
-use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp::pdu::gcc::{ConnectionType, KeyboardType, RdpVersion};
+use ironrdp::pdu::rdp::capability_sets::{MajorPlatformType, RailSupportLevel};
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
-use ironrdp_egfx::pdu::{CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV107Flags, CapabilitySet};
+use ironrdp_egfx::pdu::{CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitySet};
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod vt;
@@ -227,8 +227,10 @@ const HEVC: u32 = 0x4856_0000;
 impl GraphicsPipelineHandler for ResetHandler {
     fn capabilities(&self) -> Vec<CapabilitySet> {
         vec![
-            CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::from_bits_retain(HEVC) },
-            CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE },
+            // Not V10.x: those promise AVC444 as well, which `VtDecoder` doesn't do, and ironrdp drops them.
+            CapabilitySet::V8_1 {
+                flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE | CapabilitiesV81Flags::from_bits_retain(HEVC),
+            },
             CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
         ]
     }
@@ -387,6 +389,7 @@ fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_even
         server_key,
         None,
     )
+    .and_then(|outcome| outcome.into_connected())
     .context(LoginFailed)?;
 
     let (w, h) = (result.desktop_size.width, result.desktop_size.height);
@@ -462,7 +465,7 @@ fn active_loop(
         // 2. Server traffic.
         match framed.read_pdu() {
             Ok((action, payload)) => {
-                let outs = stage.process(&mut image, action, &payload)?;
+                let outs = stage.process(&mut image, action, &payload, None)?;
                 match handle(outs, &mut framed, &image, &frame)? {
                     Flow::Go => {}
                     Flow::End(reason) => return Ok(reason),
@@ -629,7 +632,7 @@ fn reactivate(
         let written = match sequence.next_pdu_hint() {
             Some(hint) => {
                 let pdu = framed.read_by_hint(hint).context("reactivation")?;
-                sequence.step(&pdu, &mut buf)
+                sequence.step(&pdu, None, &mut buf)
             }
             None => sequence.step_no_input(&mut buf),
         };
@@ -637,16 +640,18 @@ fn reactivate(
             framed.write_all(&buf[..len]).context("send")?;
         }
         if let ConnectionActivationState::Finalized {
-            desktop_size: size, share_id, enable_server_pointer, pointer_software_rendering, ..
+            desktop_size: size, share_id, enable_server_pointer, pointer_software_rendering, static_channel_chunk_size, ..
         } = sequence.connection_activation_state()
         {
-            stage.reactivate(
+            let ok = stage.reactivate(
                 sequence.io_channel_id(),
                 sequence.user_channel_id(),
                 share_id,
                 enable_server_pointer,
                 pointer_software_rendering,
+                static_channel_chunk_size,
             );
+            anyhow::ensure!(ok, "reactivation: bad channel chunk size");
             let mut f = frame.lock().unwrap();
             if (f.width, f.height) != (size.width, size.height) {
                 f.resize(size.width, size.height);
@@ -672,13 +677,15 @@ fn to_operation(input: Input) -> Option<Operation> {
     })
 }
 
+#[allow(deprecated)] // `enable_audio_playback` must be given, but `audio_playback_mode` replaces it
 fn connector_config(c: &Config) -> connector::Config {
     connector::Config {
         credentials: Credentials::UsernamePassword { username: c.username.clone(), password: c.password.clone() },
         domain: None,
         enable_tls: false,
         enable_credssp: true,
-        keyboard_type: KeyboardType::IbmEnhanced,
+        enable_standard_rdp_security: false,
+        keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_layout: 0,
         keyboard_functional_keys_count: 12,
@@ -695,11 +702,24 @@ fn connector_config(c: &Config) -> connector::Config {
         request_data: None,
         autologon: false,
         enable_audio_playback: true,
+        enable_audio_capture: false,
+        audio_playback_mode: Some(connector::AudioPlaybackMode::Client),
         compression_type: None,
         pointer_software_rendering: true,
         multitransport_flags: None,
+        // Without this, macrdp doesn't offer EGFX and sends plain bitmaps instead.
+        support_dyn_vc_gfx_protocol: true,
+        rdp_version: RdpVersion::V5_PLUS,
         performance_flags: PerformanceFlags::default(),
         desktop_scale_factor: 0,
+        monitor_layout: None,
+        monitor_extended_layout: None,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        relative_mouse_input: false,
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
         hardware_id: None,
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
@@ -826,6 +846,18 @@ mod tests {
         let begun = std::time::Instant::now();
         assert!(dial(&["192.0.2.1".to_owned(), a.clone()], port, none).unwrap_err().is::<WrongKey>());
         assert!(begun.elapsed() < Duration::from_secs(4));
+    }
+
+    /// Without either, macrdp sends plain bitmaps or H.264, and the picture still looks right.
+    #[test]
+    fn asks_for_egfx_with_h265() {
+        let config = Config { hosts: vec![], port: 0, username: String::new(), password: String::new(), width: 0, height: 0, known_key: None };
+        assert!(connector_config(&config).support_dyn_vc_gfx_protocol);
+        let frame = Arc::new(Mutex::new(Frame::default()));
+        let mut egfx = Egfx { inner: GraphicsPipelineClient::new(Box::new(ResetHandler(Arc::clone(&frame))), h264_decoder()), frame };
+        let sent = egfx.start(0).unwrap().iter().flat_map(|m| ironrdp_core::encode_vec(m.as_ref()).unwrap()).collect::<Vec<u8>>();
+        let flags = (HEVC | (CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE).bits()).to_le_bytes();
+        assert!(sent.windows(4).any(|w| w == flags), "{sent:x?}");
     }
 
     #[test]
