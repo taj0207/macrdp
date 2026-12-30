@@ -7,21 +7,22 @@
 
 use std::io::Write as _;
 use std::net::{TcpStream, ToSocketAddrs as _};
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context as _, bail};
-use ironrdp::cliprdr::CliprdrClient;
-use ironrdp::cliprdr::pdu::{ClipboardFormatId, OwnedFormatDataResponse};
-use ironrdp::connector::{self, ConnectionResult, Credentials};
+use anyhow::Context as _;
+use ironrdp::cliprdr::{CliprdrClient, CliprdrSvcMessages};
+use ironrdp::cliprdr::pdu::{ClipboardFormatId, FileDescriptor, OwnedFormatDataResponse};
+use ironrdp::connector::connection_activation::{ConnectionActivationFactory, ConnectionActivationState};
+use ironrdp::connector::{self, ConnectionResult, Credentials, Sequence as _};
 use ironrdp::dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp::pdu::PduResult;
 use ironrdp::pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
-use ironrdp::rdpsnd::client::Rdpsnd;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
@@ -30,12 +31,15 @@ use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 mod vt;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub mod ffi;
+mod files;
 mod side;
 pub use side::pcm_format;
-use side::Side;
+use files::{Download, Step};
+use side::{Clipboard, Side};
 
 pub struct Config {
-    pub host: String,
+    /// Addresses of the one Mac, preferred first. The first that answers as that Mac is used.
+    pub hosts: Vec<String>,
     pub port: u16,
     pub username: String,
     pub password: String,
@@ -52,15 +56,36 @@ pub enum Event {
     Connected { width: u16, height: u16, key: String },
     /// The shared frame changed; copy it out with [`Session::copy_frame`].
     Frame,
-    /// A piece of the Mac's sound, in [`pcm_format`].
-    Audio(Vec<u8>),
+    /// A piece of the Mac's sound, 44.1 kHz stereo: one AAC-LC access unit, or [`pcm_format`].
+    Audio { aac: bool, data: Vec<u8> },
     /// Text was copied on the Mac.
     Clipboard(String),
+    /// Something larger was copied on the Mac, for [`Input::Fetch`]. `None`: no longer there.
+    Offer(Option<Offer>),
+    /// The fetched image, as a BMP file.
+    Image(Vec<u8>),
+    /// How far the files are.
+    Files(Transfer),
     /// `retry`: the link broke (server restart, network change), so connecting again makes
     /// sense. False after a login failure or an orderly end such as another client taking over.
     Disconnected { reason: String, retry: bool },
     /// Ended like `Disconnected`: the server's key is not `known_key`. Holds the new fingerprint.
     KeyChanged(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Offer {
+    Image,
+    /// `count`: files and folders the user selected; `bytes`: everything in them.
+    Files { count: usize, bytes: u64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transfer {
+    Percent(u32),
+    Done,
+    /// Also for an image.
+    Failed,
 }
 
 /// The server is not the one we know.
@@ -99,6 +124,10 @@ pub enum Input {
     /// PC/AT set-1 scancode; `0xE0xx` marks an extended key.
     Key { scancode: u16, down: bool },
     Unicode { ch: char, down: bool },
+    /// Get what the Mac [`Offer`]ed; files go into this folder.
+    Fetch(PathBuf),
+    /// Put the files in this folder on the Mac's clipboard. They must stay there while it may paste them.
+    Send(PathBuf),
     Close,
 }
 
@@ -250,38 +279,85 @@ fn h264_decoder() -> Option<Box<dyn ironrdp_egfx::decode::H264Decoder>> {
 
 type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 
-fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_event: &EventFn) -> anyhow::Result<String> {
-    let addr = (config.host.as_str(), config.port)
-        .to_socket_addrs()?
-        .next()
-        .context("host not found")?;
-    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10)).context("TCP connect")?;
-    tcp.set_nodelay(true)?;
-    tcp.set_read_timeout(Some(Duration::from_secs(20)))?;
-    let client_addr = tcp.local_addr()?;
+/// Wait this long for an address before trying the next one as well.
+const HEAD_START: Duration = Duration::from_millis(400);
 
+/// Connect to the first address where `check` succeeds, preferring earlier ones.
+fn dial<T>(hosts: &[String], port: u16, mut check: impl FnMut(&str, TcpStream) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let (tx, rx) = channel();
+    let mut rest = hosts.iter();
+    let mut waiting = 0;
+    let mut error = None;
+    loop {
+        if let Some(host) = rest.next().cloned() {
+            let tx = tx.clone();
+            waiting += 1;
+            std::thread::spawn(move || {
+                let connect = || -> anyhow::Result<TcpStream> {
+                    let addr = (host.as_str(), port).to_socket_addrs()?.next().context("host not found")?;
+                    Ok(TcpStream::connect_timeout(&addr, Duration::from_secs(10))?)
+                };
+                let tcp = connect().with_context(|| format!("connecting to {host}"));
+                let _ = tx.send((host, tcp));
+            });
+        } else if waiting == 0 {
+            return Err(error.unwrap_or_else(|| anyhow::anyhow!("no address")));
+        }
+        let answer = if rest.len() > 0 { rx.recv_timeout(HEAD_START).ok() } else { rx.recv().ok() };
+        let Some((host, tcp)) = answer else { continue };
+        waiting -= 1;
+        match tcp.and_then(|tcp| check(&host, tcp)) {
+            Ok(found) => return Ok(found),
+            // Another computer at one of the addresses matters more than one that doesn't answer.
+            Err(e) if error.as_ref().is_some_and(|e: &anyhow::Error| e.is::<WrongKey>()) => tracing::info!("{host}: {e:#}"),
+            Err(e) => error = Some(e),
+        }
+    }
+}
+
+/// A connection to the right Mac, up to but not including the login.
+struct Link {
+    host: String,
+    framed: ironrdp_blocking::Framed<Tls>,
+    connector: connector::ClientConnector,
+    upgraded: ironrdp_blocking::Upgraded,
+    server_key: Vec<u8>,
+    key: String,
+    side: Receiver<Side>,
+}
+
+fn secure(config: &Config, host: &str, tcp: TcpStream, frame: &Arc<Mutex<Frame>>) -> anyhow::Result<Link> {
+    tcp.set_nodelay(true)?;
+    // With another address left to try, don't wait long for something that isn't a Mac.
+    tcp.set_read_timeout(Some(Duration::from_secs(if config.hosts.len() > 1 { 6 } else { 20 })))?;
     let egfx = Egfx {
-        inner: GraphicsPipelineClient::new(Box::new(ResetHandler(Arc::clone(&frame))), h264_decoder()),
-        frame: Arc::clone(&frame),
+        inner: GraphicsPipelineClient::new(Box::new(ResetHandler(Arc::clone(frame))), h264_decoder()),
+        frame: Arc::clone(frame),
     };
     let (side_tx, side) = channel();
-    let mut connector = connector::ClientConnector::new(connector_config(&config), client_addr)
+    let mut connector = connector::ClientConnector::new(connector_config(config), tcp.local_addr()?)
         .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx))
-        .with_static_channel(Rdpsnd::new(Box::new(side::Sound::new(side_tx.clone()))))
-        .with_static_channel(CliprdrClient::new(Box::new(side::Clipboard::new(side_tx))));
+        .with_static_channel(side::SoundChannel::new(side_tx.clone()))
+        .with_static_channel(CliprdrClient::new(Box::new(Clipboard::new(side_tx))));
 
     let mut framed = ironrdp_blocking::Framed::new(tcp);
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).context("RDP negotiation")?;
-    let (tls, server_key) = tls_upgrade(framed.into_inner_no_leftover(), &config.host)?;
+    let (tls, server_key) = tls_upgrade(framed.into_inner_no_leftover(), host)?;
     let key = check_key(&server_key, config.known_key.as_deref())?; // before CredSSP sends anything
     let upgraded = ironrdp_blocking::mark_as_upgraded(should_upgrade, &mut connector);
-    let mut framed = ironrdp_blocking::Framed::new(tls);
+    tls.sock.set_read_timeout(Some(Duration::from_secs(20)))?;
+    Ok(Link { host: host.to_owned(), framed: ironrdp_blocking::Framed::new(tls), connector, upgraded, server_key, key, side })
+}
+
+fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_event: &EventFn) -> anyhow::Result<String> {
+    let Link { host, mut framed, connector, upgraded, server_key, key, side } =
+        dial(&config.hosts, config.port, |host, tcp| secure(&config, host, tcp, &frame))?;
     let result = ironrdp_blocking::connect_finalize(
         upgraded,
         connector,
         &mut framed,
         &mut NoNetwork,
-        config.host.clone().into(),
+        host.into(),
         server_key,
         None,
     )
@@ -296,10 +372,12 @@ fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_even
     }
     on_event(Event::Connected { width: w, height: h, key });
 
-    // Short read timeout = how often we look at the input queue while the link is quiet.
-    framed.get_inner().0.sock.set_read_timeout(Some(Duration::from_millis(8)))?;
+    framed.get_inner().0.sock.set_read_timeout(Some(POLL))?;
     active_loop(result, framed, input, side, frame, on_event)
 }
+
+/// Read timeout: how often we look at the input queue while the link is quiet.
+const POLL: Duration = Duration::from_millis(8);
 
 fn active_loop(
     result: ConnectionResult,
@@ -314,6 +392,7 @@ fn active_loop(
         result.desktop_size.width,
         result.desktop_size.height,
     );
+    let activation = result.activation_factory;
     let mut stage: ActiveStage = ActiveStageBuilder {
         static_channels: result.static_channels,
         user_channel_id: result.user_channel_id,
@@ -341,13 +420,15 @@ fn active_loop(
                     }
                     return Ok("closed".into());
                 }
+                Input::Fetch(dir) => fetch(&mut stage, &mut framed, dir, on_event)?,
+                Input::Send(dir) => send_files(&mut stage, &mut framed, &dir)?,
                 other => ops.extend(to_operation(other)),
             }
         }
         if !ops.is_empty() {
             let events = db.apply(ops);
             let outs = stage.process_fastpath_input(&mut image, &events)?;
-            if let Some(reason) = handle(outs, &mut framed, &image, &frame)? {
+            if let Flow::End(reason) = handle(outs, &mut framed, &image, &frame)? {
                 return Ok(reason);
             }
         }
@@ -356,8 +437,10 @@ fn active_loop(
         match framed.read_pdu() {
             Ok((action, payload)) => {
                 let outs = stage.process(&mut image, action, &payload)?;
-                if let Some(reason) = handle(outs, &mut framed, &image, &frame)? {
-                    return Ok(reason);
+                match handle(outs, &mut framed, &image, &frame)? {
+                    Flow::Go => {}
+                    Flow::End(reason) => return Ok(reason),
+                    Flow::Reactivate => image = reactivate(&activation, &mut stage, &mut framed, &frame)?,
                 }
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
@@ -366,21 +449,26 @@ fn active_loop(
 
         // 3. Sound and clipboard.
         for s in side.try_iter() {
-            let reply = match s {
-                Side::Audio(pcm) => {
-                    on_event(Event::Audio(pcm));
-                    continue;
+            match s {
+                Side::Audio { aac, data } => on_event(Event::Audio { aac, data }),
+                Side::Text(text) => on_event(Event::Clipboard(text)),
+                Side::Image(bmp) => on_event(Event::Image(bmp)),
+                Side::ImageFailed => on_event(Event::Files(Transfer::Failed)),
+                Side::Offer(offer) => on_event(Event::Offer(offer)),
+                Side::AnnounceNothing => { clip(&mut stage, &mut framed, |c| c.initiate_copy(&[]))?; }
+                Side::Fetch(format) => { clip(&mut stage, &mut framed, |c| c.initiate_paste(format))?; }
+                Side::Refuse => { clip(&mut stage, &mut framed, |c| c.submit_format_data(OwnedFormatDataResponse::new_error()))?; }
+                Side::Serve(request) => {
+                    let path = clipboard(&mut stage)?.requested_file(&request);
+                    clip(&mut stage, &mut framed, |c| c.submit_file_contents(files::answer(path.as_deref(), &request)))?;
                 }
-                Side::Text(text) => {
-                    on_event(Event::Clipboard(text));
-                    continue;
+                Side::Piece(piece) => {
+                    let clipboard = clipboard(&mut stage)?;
+                    let Some(download) = &mut clipboard.download else { continue };
+                    let step = download.piece(&piece);
+                    advance(&mut stage, &mut framed, step, on_event)?;
                 }
-                Side::AnnounceNothing => clipboard(&mut stage)?.initiate_copy(&[]),
-                Side::FetchText => clipboard(&mut stage)?.initiate_paste(ClipboardFormatId::CF_UNICODETEXT),
-                Side::Refuse => clipboard(&mut stage)?.submit_format_data(OwnedFormatDataResponse::new_error()),
-            };
-            let bytes = stage.process_svc_processor_messages(reply.map_err(|e| anyhow::anyhow!("clipboard: {e}"))?)?;
-            framed.write_all(&bytes).context("send")?;
+            }
         }
 
         // 4. Tell the UI when the picture changed.
@@ -392,17 +480,95 @@ fn active_loop(
     }
 }
 
-fn clipboard(stage: &mut ActiveStage) -> anyhow::Result<&mut CliprdrClient> {
+type Reply = PduResult<CliprdrSvcMessages<ironrdp::cliprdr::Client>>;
+
+fn cliprdr(stage: &mut ActiveStage) -> anyhow::Result<&mut CliprdrClient> {
     stage.get_svc_processor_mut::<CliprdrClient>().context("no clipboard channel")
 }
 
-/// Act on ActiveStage outputs; `Some(reason)` ends the session.
+fn clipboard(stage: &mut ActiveStage) -> anyhow::Result<&mut Clipboard> {
+    cliprdr(stage)?.downcast_backend_mut().context("no clipboard")
+}
+
+/// Send what `f` returns. A Mac that can't do it (file copying off) costs the copy, not the session.
+fn clip(stage: &mut ActiveStage, framed: &mut ironrdp_blocking::Framed<Tls>, f: impl FnOnce(&mut CliprdrClient) -> Reply) -> anyhow::Result<bool> {
+    let reply = match f(cliprdr(stage)?) {
+        Ok(reply) => reply,
+        Err(e) => {
+            tracing::warn!("clipboard: {e}");
+            return Ok(false);
+        }
+    };
+    let bytes = stage.process_svc_processor_messages(reply)?;
+    framed.write_all(&bytes).context("send")?;
+    Ok(true)
+}
+
+/// The user wants what the Mac offered.
+fn fetch(stage: &mut ActiveStage, framed: &mut ironrdp_blocking::Framed<Tls>, dir: PathBuf, on_event: &EventFn) -> anyhow::Result<()> {
+    let clipboard = clipboard(stage)?;
+    if clipboard.files.is_empty() {
+        clipboard.fetch(ClipboardFormatId::CF_DIB);
+        return Ok(());
+    }
+    // A new number, so that a late piece of a download given up now is not taken for ours.
+    let stream = clipboard.download.as_ref().map_or(1, Download::next_stream);
+    let mut download = Download::new(dir, clipboard.files.clone(), stream);
+    let step = download.step();
+    clipboard.download = Some(download);
+    advance(stage, framed, step, on_event)
+}
+
+/// Ask for the next piece of the running download, or report how it ended.
+fn advance(stage: &mut ActiveStage, framed: &mut ironrdp_blocking::Framed<Tls>, step: anyhow::Result<Step>, on_event: &EventFn) -> anyhow::Result<()> {
+    let end = match step {
+        Ok(Step::NotOurs) => return Ok(()),
+        Ok(Step::Ask(request)) => {
+            if clip(stage, framed, |c| c.request_file_contents(request))? {
+                let percent = clipboard(stage)?.download.as_ref().map_or(0, Download::percent);
+                on_event(Event::Files(Transfer::Percent(percent)));
+                return Ok(());
+            }
+            Transfer::Failed
+        }
+        Ok(Step::Finished) => Transfer::Done,
+        Err(e) => {
+            tracing::warn!("files from the Mac: {e:#}");
+            Transfer::Failed
+        }
+    };
+    clipboard(stage)?.download = None;
+    on_event(Event::Files(end));
+    Ok(())
+}
+
+fn send_files(stage: &mut ActiveStage, framed: &mut ironrdp_blocking::Framed<Tls>, dir: &std::path::Path) -> anyhow::Result<()> {
+    let uploads = files::uploads(dir).unwrap_or_else(|e| {
+        tracing::warn!("files for the Mac: {e}");
+        Vec::new()
+    });
+    if uploads.is_empty() {
+        return Ok(());
+    }
+    let list = uploads.iter().map(|u| FileDescriptor::new(u.name.clone()).with_file_size(u.size)).collect();
+    clipboard(stage)?.upload = uploads;
+    clip(stage, framed, |c| c.initiate_file_copy(list))?;
+    Ok(())
+}
+
+enum Flow {
+    Go,
+    End(String),
+    Reactivate,
+}
+
+/// Act on ActiveStage outputs.
 fn handle(
     outs: Vec<ActiveStageOutput>,
     framed: &mut ironrdp_blocking::Framed<Tls>,
     image: &DecodedImage,
     frame: &Mutex<Frame>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Flow> {
     for out in outs {
         match out {
             ActiveStageOutput::ResponseFrame(f) => framed.write_all(&f).context("send")?,
@@ -413,14 +579,57 @@ fn handle(
                 let mut f = frame.lock().unwrap();
                 f.blit(r.left, r.top, r.right - r.left + 1, r.bottom - r.top + 1, &image.data()[start..], stride);
             }
-            ActiveStageOutput::Terminate(reason) => return Ok(Some(format!("{reason}"))),
-            // shortcut: no Deactivation-Reactivation yet, so a server reactivation (resize,
-            // macrdp blank recovery) ends the session; port ironrdp-client's sequence when needed.
-            ActiveStageOutput::DeactivateAll => bail!("server requested reactivation (not supported yet)"),
+            ActiveStageOutput::Terminate(reason) => return Ok(Flow::End(format!("{reason}"))),
+            ActiveStageOutput::DeactivateAll => return Ok(Flow::Reactivate),
             _ => {}
         }
     }
-    Ok(None)
+    Ok(Flow::Go)
+}
+
+/// Deactivation-Reactivation Sequence (MS-RDPBCGR 1.3.1.3): the server starts the session over, usually
+/// in another size, on the same connection. Returns the new picture for the legacy bitmap path.
+fn reactivate(
+    activation: &ConnectionActivationFactory,
+    stage: &mut ActiveStage,
+    framed: &mut ironrdp_blocking::Framed<Tls>,
+    frame: &Mutex<Frame>,
+) -> anyhow::Result<DecodedImage> {
+    framed.get_inner().0.sock.set_read_timeout(Some(Duration::from_secs(20)))?;
+    let mut sequence = activation.create();
+    let mut buf = ironrdp_core::WriteBuf::new();
+    let image = loop {
+        buf.clear();
+        let written = match sequence.next_pdu_hint() {
+            Some(hint) => {
+                let pdu = framed.read_by_hint(hint).context("reactivation")?;
+                sequence.step(&pdu, &mut buf)
+            }
+            None => sequence.step_no_input(&mut buf),
+        };
+        if let Some(len) = written.context("reactivation")?.size() {
+            framed.write_all(&buf[..len]).context("send")?;
+        }
+        if let ConnectionActivationState::Finalized {
+            desktop_size: size, share_id, enable_server_pointer, pointer_software_rendering, ..
+        } = sequence.connection_activation_state()
+        {
+            stage.reactivate(
+                sequence.io_channel_id(),
+                sequence.user_channel_id(),
+                share_id,
+                enable_server_pointer,
+                pointer_software_rendering,
+            );
+            let mut f = frame.lock().unwrap();
+            if (f.width, f.height) != (size.width, size.height) {
+                f.resize(size.width, size.height);
+            }
+            break DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, size.width, size.height);
+        }
+    };
+    framed.get_inner().0.sock.set_read_timeout(Some(POLL))?;
+    Ok(image)
 }
 
 fn to_operation(input: Input) -> Option<Operation> {
@@ -433,7 +642,7 @@ fn to_operation(input: Input) -> Option<Operation> {
         Input::Key { scancode, down: false } => Operation::KeyReleased(Scancode::from_u16(scancode)),
         Input::Unicode { ch, down: true } => Operation::UnicodeKeyPressed(ch),
         Input::Unicode { ch, down: false } => Operation::UnicodeKeyReleased(ch),
-        Input::Close => return None,
+        Input::Fetch(_) | Input::Send(_) | Input::Close => return None,
     })
 }
 
@@ -570,6 +779,23 @@ mod tests {
         let WrongKey(found) = check_key(b"other", Some(&key)).unwrap_err();
         assert!(check_key(b"other", Some(&found)).is_ok());
         assert!(check_key(b"mac", Some("")).is_err());
+    }
+
+    #[test]
+    fn a_second_address_is_used_when_the_first_is_not_our_mac() {
+        let (a, b) = ("127.0.0.1".to_owned(), "127.1".to_owned());
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = server.local_addr().unwrap().port();
+        let hosts = [a.clone(), b.clone()];
+        let mut tried = Vec::new();
+        assert_eq!(dial(&hosts, port, |h, _| { tried.push(h.to_owned()); Ok(h.to_owned()) }).unwrap(), a);
+        assert_eq!(tried, [a.clone()], "the second is left alone when the first answers");
+        let only_b = |h: &str, _| if h == b { Ok(h.to_owned()) } else { Err(WrongKey("x".into()).into()) };
+        assert_eq!(dial(&hosts, port, only_b).unwrap(), b);
+        // The wrong Mac is reported even if the other address fails later for a lesser reason.
+        let none = |h: &str, _| -> anyhow::Result<()> { if h == b { Err(anyhow::anyhow!("no")) } else { Err(WrongKey("x".into()).into()) } };
+        assert!(dial(&hosts, port, none).unwrap_err().is::<WrongKey>());
+        assert!(dial(&[], port, none).is_err());
     }
 
     #[test]

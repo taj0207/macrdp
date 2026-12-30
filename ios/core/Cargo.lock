@@ -1335,6 +1335,7 @@ dependencies = [
  "ironrdp-rdpsnd",
  "ironrdp-server",
  "ironrdp-session",
+ "ironrdp-svc",
 ]
 
 [[package]]

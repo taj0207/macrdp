@@ -1,20 +1,23 @@
 //! Stand-in Mac for testing the app: serves a still test picture and prints every
 //! input event it receives, one per line, without touching the real desktop. It also plays a
-//! quiet 440 Hz tone, and copies "before" when a client connects and "copied" 3 s later.
+//! quiet 440 Hz tone (as AAC, encoded by the real server's code), and copies "before" when a client
+//! connects and "copied" 3 s later. Typing 7 copies an image, 8 copies files, 9 changes the desktop size.
+//! Files the client offers are fetched and their size and content checksum printed.
 //!
 //!   cargo run --example fakemac -- <port> <cert.pem> <key.pem>      (login: test / test)
 
 use std::num::{NonZeroU16, NonZeroUsize};
 use std::path::Path;
+use std::sync::atomic::{AtomicU8, AtomicU16, Ordering::Relaxed};
 use std::time::Duration;
 
 use ironrdp::cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp::cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest, FileContentsResponse,
-    FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
+    ClipboardFileAttributes, ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsFlags,
+    FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
 };
 use ironrdp::pdu::rdp::capability_sets::BitmapCodecs;
-use ironrdp::rdpsnd::pdu::AudioFormat;
+use ironrdp::rdpsnd::pdu::{AudioFormat, WaveFormat};
 use ironrdp::rdpsnd::server::{NegotiatedFormat, RdpsndError};
 use ironrdp_server::tokio;
 use ironrdp_server::tokio::sync::mpsc::UnboundedSender;
@@ -24,14 +27,45 @@ use ironrdp_server::{
     RdpsndServerMessage, ServerEvent, ServerEventSender, SoundServerFactory, TlsIdentityCtx,
 };
 
+#[path = "../../../src/aac.rs"]
+#[allow(dead_code)]
+mod aac;
+
 const W: u16 = 1512;
-const H: u16 = 982;
+/// Typing 9 changes it.
+static H: AtomicU16 = AtomicU16::new(982);
+/// The last command typed by the client, for the clipboard.
+static COMMAND: AtomicU8 = AtomicU8::new(0);
+
+/// What typing 8 copies: a folder with a file bigger than one piece, and an empty file.
+fn big_file() -> Vec<u8> {
+    (0..700_000u32).map(|i| (i % 251) as u8).collect()
+}
+
+fn checksum(data: &[u8]) -> u32 {
+    data.iter().fold(0, |sum, &b| sum.wrapping_mul(31).wrapping_add(b.into()))
+}
+
+/// 2 by 2, in the layout the real server sends: top-down BGRA.
+fn image() -> Vec<u8> {
+    let mut dib = Vec::new();
+    for v in [40i32, 2, -2, 1 | 32 << 16, 0, 16, 0, 0, 0, 0] {
+        dib.extend_from_slice(&v.to_le_bytes());
+    }
+    for pixel in [[0, 0, 255, 255], [0, 255, 0, 255], [255, 0, 0, 255], [255, 255, 255, 255u8]] {
+        dib.extend_from_slice(&pixel);
+    }
+    dib
+}
 
 struct Fake;
 
 impl RdpServerInputHandler for Fake {
     fn keyboard(&mut self, event: KeyboardEvent) {
         println!("{event:?}");
+        if let KeyboardEvent::UnicodePressed(c @ 0x37..=0x39) = event {
+            COMMAND.store(c as u8, Relaxed);
+        }
     }
     fn mouse(&mut self, event: MouseEvent) {
         println!("{event:?}");
@@ -41,10 +75,11 @@ impl RdpServerInputHandler for Fake {
 #[async_trait::async_trait]
 impl RdpServerDisplay for Fake {
     async fn size(&mut self) -> DesktopSize {
-        DesktopSize { width: W, height: H }
+        DesktopSize { width: W, height: H.load(Relaxed) }
     }
     async fn updates(&mut self) -> anyhow::Result<Box<dyn RdpServerDisplayUpdates>> {
-        println!("client connected");
+        let resized = COMMAND.compare_exchange(b'9', 0, Relaxed, Relaxed).is_ok();
+        println!("{}", if resized { "client took the new size" } else { "client connected" });
         Ok(Box::new(Updates(false)))
     }
 }
@@ -55,16 +90,21 @@ struct Updates(bool);
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> anyhow::Result<Option<DisplayUpdate>> {
         if std::mem::replace(&mut self.0, true) {
-            std::future::pending::<()>().await;
+            while COMMAND.load(Relaxed) != b'9' {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            H.store(700, Relaxed);
+            return Ok(Some(DisplayUpdate::Resize(DesktopSize { width: W, height: 700 })));
         }
+        let h = H.load(Relaxed);
         tokio::time::sleep(Duration::from_millis(100)).await;
         let stride = NonZeroUsize::new(usize::from(W) * 4).unwrap();
-        let data: Vec<u8> = (0..H).flat_map(|y| (0..W).flat_map(move |x| pixel(x, y))).collect();
+        let data: Vec<u8> = (0..h).flat_map(|y| (0..W).flat_map(move |x| pixel(x, y, h))).collect();
         Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
             x: 0,
             y: 0,
             width: NonZeroU16::new(W).unwrap(),
-            height: NonZeroU16::new(H).unwrap(),
+            height: NonZeroU16::new(h).unwrap(),
             format: PixelFormat::BgrA32,
             data: data.into(),
             stride,
@@ -73,10 +113,10 @@ impl RdpServerDisplayUpdates for Updates {
 }
 
 /// A light menu bar, a dock and a 100 px checkerboard, so position and zoom are visible.
-fn pixel(x: u16, y: u16) -> [u8; 4] {
+fn pixel(x: u16, y: u16, h: u16) -> [u8; 4] {
     if y < 30 {
         [235, 235, 235, 255]
-    } else if y > H - 70 && (400..W - 400).contains(&x) {
+    } else if y > h - 70 && (400..W - 400).contains(&x) {
         [200, 160, 90, 255]
     } else if (x / 100 + y / 100) % 2 == 0 {
         [110, 70, 40, 255]
@@ -92,11 +132,38 @@ struct Side {
     formats: Vec<AudioFormat>,
     text: std::sync::Arc<std::sync::Mutex<&'static str>>,
     tone: Option<std::sync::Arc<tokio::task::JoinHandle<()>>>,
+    /// Files from the client: name, size, and what arrived of the current one.
+    incoming: Vec<(String, u64)>,
+    data: Vec<u8>,
+    incoming_index: usize,
 }
 
 impl Side {
     fn send(&self, e: ServerEvent) {
         let _ = self.events.as_ref().expect("set by the server").send(e);
+    }
+    fn clip(&self, m: ClipboardMessage) {
+        self.send(ServerEvent::Clipboard(m));
+    }
+    /// Ask for the rest of the first file in `incoming`, or finish it and go on.
+    fn next_piece(&mut self) {
+        while let Some((name, size)) = self.incoming.first() {
+            let left = size - self.data.len() as u64;
+            if left > 0 {
+                return self.clip(ClipboardMessage::SendFileContentsRequest(FileContentsRequest {
+                    stream_id: 1,
+                    index: self.incoming_index as i32,
+                    flags: FileContentsFlags::RANGE,
+                    position: self.data.len() as u64,
+                    requested_size: left.min(1 << 20) as u32,
+                    data_id: None,
+                }));
+            }
+            println!("client file: {name} {} bytes checksum {}", self.data.len(), checksum(&self.data));
+            self.data.clear();
+            self.incoming.remove(0);
+            self.incoming_index += 1;
+        }
     }
 }
 
@@ -119,10 +186,23 @@ impl RdpsndServerHandler for Side {
     fn choose_format<'a>(&mut self, common: &'a [NegotiatedFormat]) -> Option<&'a NegotiatedFormat> {
         common.first()
     }
-    fn start(&mut self, _: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
+    fn start(&mut self, format: &NegotiatedFormat) -> Result<(), Box<dyn RdpsndError>> {
         let me = self.clone();
+        let aac = format.format().format == WaveFormat::AAC_MS;
+        println!("sound: {}", if aac { "AAC" } else { "PCM" });
         self.tone = Some(std::sync::Arc::new(tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(20));
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            let (packets_tx, mut packets) = tokio::sync::mpsc::unbounded_channel();
+            // The encoder can't move between threads.
+            std::thread::spawn(move || {
+                let mut encoder = aac::AacEncoder::new(44_100, 2, 128_000).expect("AAC encoder");
+                for pcm in rx {
+                    for p in encoder.encode(&pcm).expect("encode") {
+                        let _ = packets_tx.send(p);
+                    }
+                }
+            });
             for n in 0u32.. {
                 tick.tick().await;
                 let wave = (n * 882..(n + 1) * 882)
@@ -131,8 +211,15 @@ impl RdpsndServerHandler for Side {
                         let [a, b] = (v as i16).to_le_bytes();
                         [a, b, a, b]
                     })
-                    .collect();
-                me.send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(wave, n * 20)));
+                    .collect::<Vec<u8>>();
+                if aac {
+                    let _ = tx.send(wave);
+                    while let Ok(p) = packets.try_recv() {
+                        me.send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(p, n * 20)));
+                    }
+                } else {
+                    me.send(ServerEvent::Rdpsnd(RdpsndServerMessage::Wave(wave, n * 20)));
+                }
             }
         })));
         Ok(())
@@ -159,7 +246,7 @@ impl CliprdrBackend for Side {
         "/tmp"
     }
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        ClipboardGeneralCapabilityFlags::empty()
+        ClipboardGeneralCapabilityFlags::STREAM_FILECLIP_ENABLED | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
     }
     fn on_ready(&mut self) {
         let me = self.clone();
@@ -168,7 +255,22 @@ impl CliprdrBackend for Side {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 *me.text.lock().unwrap() = text;
                 let formats = vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
-                me.send(ServerEvent::Clipboard(ClipboardMessage::SendInitiateCopy(formats)));
+                me.clip(ClipboardMessage::SendInitiateCopy(formats));
+            }
+            loop {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if me.events.as_ref().is_none_or(UnboundedSender::is_closed) {
+                    return;
+                }
+                if COMMAND.compare_exchange(b'7', 0, Relaxed, Relaxed).is_ok() {
+                    me.clip(ClipboardMessage::SendInitiateCopy(vec![ClipboardFormat::new(ClipboardFormatId::CF_DIB)]));
+                } else if COMMAND.compare_exchange(b'8', 0, Relaxed, Relaxed).is_ok() {
+                    me.clip(ClipboardMessage::SendInitiateFileCopy(vec![
+                        FileDescriptor::new("folder").with_attributes(ClipboardFileAttributes::DIRECTORY),
+                        FileDescriptor::new("big.bin").with_relative_path("folder").with_file_size(big_file().len() as u64),
+                        FileDescriptor::new("empty.txt").with_file_size(0),
+                    ]));
+                }
             }
         });
     }
@@ -176,16 +278,44 @@ impl CliprdrBackend for Side {
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
     fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
         println!("client offered {} clipboard formats", formats.len());
+        if let Some(f) = formats.iter().find(|f| f.name.as_ref().is_some_and(|n| n.value() == "FileGroupDescriptorW")) {
+            self.clip(ClipboardMessage::SendInitiatePaste(f.id));
+        }
     }
-    fn on_format_data_request(&mut self, _: FormatDataRequest) {
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], _: Option<u32>) {
+        self.incoming = files.iter().map(|f| (f.name.clone(), f.file_size.unwrap_or(0))).collect();
+        self.incoming_index = 0;
+        self.data.clear();
+        self.next_piece();
+    }
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        if request.format == ClipboardFormatId::CF_DIB {
+            println!("image fetched");
+            return self.clip(ClipboardMessage::SendFormatData(OwnedFormatDataResponse::new_data(image())));
+        }
         let text = *self.text.lock().unwrap();
         println!("clipboard fetched: {text}");
         let data = OwnedFormatDataResponse::new_unicode_string(text);
-        self.send(ServerEvent::Clipboard(ClipboardMessage::SendFormatData(data)));
+        self.clip(ClipboardMessage::SendFormatData(data));
     }
     fn on_format_data_response(&mut self, _: FormatDataResponse<'_>) {}
-    fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
-    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+    fn on_file_contents_request(&mut self, r: FileContentsRequest) {
+        let data = big_file();
+        let from = (r.position as usize).min(data.len());
+        let to = (from + r.requested_size as usize).min(data.len());
+        if to == data.len() {
+            println!("files fetched to the end");
+        }
+        self.clip(ClipboardMessage::SendFileContentsResponse(FileContentsResponse::new_data_response(r.stream_id, data[from..to].to_vec())));
+    }
+    fn on_file_contents_response(&mut self, r: FileContentsResponse<'_>) {
+        if r.is_error() {
+            println!("client refused a file");
+            return;
+        }
+        self.data.extend_from_slice(r.data());
+        self.next_piece();
+    }
     fn on_lock(&mut self, _: LockDataId) {}
     fn on_unlock(&mut self, _: LockDataId) {}
 }
@@ -197,7 +327,11 @@ async fn main() -> anyhow::Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let tls = TlsIdentityCtx::init_from_paths(Path::new(&a[2]), Path::new(&a[3]))?;
     let acceptor = tls.make_acceptor()?;
-    let side = Side { formats: vec![macrdp_mobile_core::pcm_format()], ..Side::default() };
+    let pcm = macrdp_mobile_core::pcm_format();
+    // As `aac_format` in the server's src/audio.rs.
+    let aac = AudioFormat { format: WaveFormat::AAC_MS, n_avg_bytes_per_sec: 128_000 / 8, ..pcm.clone() };
+    let formats = if std::env::var_os("PCM").is_some() { vec![pcm] } else { vec![aac, pcm] };
+    let side = Side { formats, ..Side::default() };
     let mut server = RdpServer::builder()
         .with_addr(([127, 0, 0, 1], a[1].parse::<u16>()?))
         .with_hybrid(acceptor, tls.pub_key)

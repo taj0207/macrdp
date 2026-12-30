@@ -7,7 +7,7 @@ use std::ffi::{CStr, CString, c_char, c_void};
 
 use ironrdp::input::MouseButton;
 
-use crate::{Config, Event, Input, Session};
+use crate::{Config, Event, Input, Offer, Session, Transfer};
 
 pub type EventCallback = extern "C" fn(ctx: *mut c_void, kind: i32, a: u32, b: u32, msg: *const c_char);
 
@@ -16,6 +16,9 @@ pub const EVENT_FRAME: i32 = 2;
 pub const EVENT_DISCONNECTED: i32 = 3;
 pub const EVENT_AUDIO: i32 = 4;
 pub const EVENT_CLIPBOARD: i32 = 5;
+pub const EVENT_OFFER: i32 = 6;
+pub const EVENT_IMAGE: i32 = 7;
+pub const EVENT_FILES: i32 = 8;
 
 struct Ctx(*mut c_void);
 // SAFETY: the Swift side guarantees ctx stays valid until the DISCONNECTED event and
@@ -28,9 +31,10 @@ unsafe fn str_arg(p: *const c_char) -> String {
 
 /// # Safety
 /// String arguments must be NUL-terminated (or null); `ctx` must outlive the session.
+/// `hosts`: one or more addresses of the same Mac, separated by spaces.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mrc_connect(
-    host: *const c_char,
+    hosts: *const c_char,
     port: u16,
     user: *const c_char,
     pass: *const c_char,
@@ -41,7 +45,7 @@ pub unsafe extern "C" fn mrc_connect(
     ctx: *mut c_void,
 ) -> *mut Session {
     let config = unsafe {
-        Config { host: str_arg(host), port, username: str_arg(user), password: str_arg(pass), width, height, known_key: (!known_key.is_null()).then(|| str_arg(known_key)) }
+        Config { hosts: str_arg(hosts).split_whitespace().map(str::to_owned).collect(), port, username: str_arg(user), password: str_arg(pass), width, height, known_key: (!known_key.is_null()).then(|| str_arg(known_key)) }
     };
     let ctx = Ctx(ctx);
     let on_event = move |e: Event| {
@@ -52,8 +56,25 @@ pub unsafe extern "C" fn mrc_connect(
                 cb(ctx.0, EVENT_CONNECTED, width.into(), height.into(), key.as_ptr());
             }
             Event::Frame => cb(ctx.0, EVENT_FRAME, 0, 0, std::ptr::null()),
-            Event::Audio(pcm) => cb(ctx.0, EVENT_AUDIO, pcm.len() as u32, 0, pcm.as_ptr().cast()),
+            Event::Audio { aac, data } => cb(ctx.0, EVENT_AUDIO, data.len() as u32, aac.into(), data.as_ptr().cast()),
             Event::Clipboard(text) => cb(ctx.0, EVENT_CLIPBOARD, text.len() as u32, 0, text.as_ptr().cast()),
+            Event::Offer(offer) => {
+                let (kind, kb) = match offer {
+                    None => (0, 0),
+                    Some(Offer::Image) => (1, 0),
+                    Some(Offer::Files { count, bytes }) => (1 + count as u32, u32::try_from(bytes.div_ceil(1000)).unwrap_or(u32::MAX)),
+                };
+                cb(ctx.0, EVENT_OFFER, kind, kb, std::ptr::null());
+            }
+            Event::Image(bmp) => cb(ctx.0, EVENT_IMAGE, bmp.len() as u32, 0, bmp.as_ptr().cast()),
+            Event::Files(t) => {
+                let (percent, state) = match t {
+                    Transfer::Percent(p) => (p, 0),
+                    Transfer::Done => (100, 1),
+                    Transfer::Failed => (0, 2),
+                };
+                cb(ctx.0, EVENT_FILES, percent, state, std::ptr::null());
+            }
             Event::Disconnected { reason, retry } => {
                 let msg = CString::new(reason.replace('\0', " ")).unwrap_or_default();
                 cb(ctx.0, EVENT_DISCONNECTED, retry.into(), 0, msg.as_ptr());
@@ -105,6 +126,20 @@ pub extern "C" fn mrc_unicode(s: *mut Session, ch: u32, down: bool) {
     if let Some(ch) = char::from_u32(ch) {
         with(s, Input::Unicode { ch, down });
     }
+}
+
+/// # Safety
+/// `dir` must be NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mrc_fetch(s: *mut Session, dir: *const c_char) {
+    with(s, Input::Fetch(unsafe { str_arg(dir) }.into()));
+}
+
+/// # Safety
+/// `dir` must be NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mrc_send_files(s: *mut Session, dir: *const c_char) {
+    with(s, Input::Send(unsafe { str_arg(dir) }.into()));
 }
 
 /// Copy the current frame into `dst` (RGBA, `w*h*4` bytes). Returns false if `dst`
