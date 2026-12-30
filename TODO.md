@@ -5,10 +5,27 @@ linked docs / vendored `CLAUDE.md`s / commit history — this is just the index 
 "what's currently to be made." Keep it pruned: move items to *Done* only briefly,
 then delete; promote a parked item to *In flight* when work actually starts.
 
+## This fork (taj0207/macrdp), in this order
+
+The rest of this file comes from upstream. Agreed 2026-12-30.
+
+- [ ] **1. Merge upstream v1.0.0** (`9a0fa38`): 4 commits past v0.19.6, mostly docs and setting descriptions. A trial merge
+  conflicts only in `docs/images/manual/settings-connection.png` (regenerate it).
+- [ ] **2. iOS app: AAC sound.** PCM takes 1.4 Mbit/s while something plays, AAC about 0.13. macrdp has it
+  (`ENABLE_AAC=1`, off on this Mac; Windows clients that accept it then get AAC too); the app has to offer and decode it
+  (`ios/core/src/side.rs`, `SoundPlayer.swift`).
+- [ ] **3. Adaptive bitrate for mobile data.** Try `ADAPTIVE_BITRATE=1` (off on this Mac) with the iPhone on cellular. Known
+  issue below: video can stay blocky for a while after congestion.
+- [ ] **4. iOS app: two addresses for one Mac** (home and Tailscale), using whichever answers. The remembered key must be the
+  Mac's, not the address's.
+- [ ] **5. iOS app: copy images and files**, not only text.
+- [ ] **6. iOS app: follow a resolution change without disconnecting** (Deactivation-Reactivation; the `shortcut:` in
+  `ios/core/src/lib.rs`). The app reconnects by itself today.
+- [ ] **7. iOS app: H.265 between the app and macrdp**, to use less than H.264. Both ends need it; other clients stay on
+  H.264. Measure the saving first.
+
 ## In flight (needs an action)
 
-- [ ] **Login window: confirm automatic login on a real logout** (`6147ee8`, installed 2026-12-29). Only tested by typing into
-  a password field in a user session; the first version hung there. Log: `/Library/Logs/macrdp-loginwindow/`.
 - [ ] **Signing moved to the new Developer ID certificate (2026-12-11); renew it before 2028-01-09.**
   The new certificate (G2 intermediate, SHA-1 `DBB38262…C795`) is the only Developer ID identity on
   the signing Mac now; the old one (expiring 2027-02-01) was removed from the Keychain, not revoked,
@@ -203,9 +220,7 @@ then delete; promote a parked item to *In flight* when work actually starts.
 
 ## Deferred — scoped, not started
 
-- [ ] **iOS app: H.265 between the app and macrdp** — less bandwidth than H.264; the next step if the picture path is worked
-  on. Both ends need it; other clients stay on H.264. Details: `ios/README.md`, "Not done yet".
-- [ ] **iOS app: Windows hosts show a garbled picture** — not planned for now, after H.265 if ever. Details: same place.
+- [ ] **iOS app: Windows hosts show a garbled picture** — not planned for now, after H.265 if ever. Details: `ios/README.md`.
 - [ ] **After 1.0, in this order (from a comparison with another macOS RDP server, 2026-12-27):**
   1. **Mouse back/forward buttons.** IronRDP already advertises extended-mouse support and delivers
      `MouseButton::X1`/`X2`, but `input.rs` handles only left, right and middle, so the client's back
