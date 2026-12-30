@@ -39,7 +39,7 @@ run_admin() {
 }
 
 TMP="$(mktemp -d)"; chmod 700 "$TMP"
-trap 'rm -P "$TMP"/pw 2>/dev/null || true; rm -rf "$TMP"' EXIT
+trap 'rm -P "$TMP"/pw "$TMP"/pw.cmd 2>/dev/null || true; rm -rf "$TMP"' EXIT
 
 if [ "${1:-}" = "--uninstall" ]; then
     cat > "$TMP/root.sh" <<EOF
@@ -60,6 +60,15 @@ fi
 umask 077
 security find-generic-password -s macrdp -a "$ME" -w | tr -d '\n' > "$TMP/pw"
 [ -s "$TMP/pw" ] || { echo "no Keychain entry service=macrdp account=$ME"; exit 1; }
+# Stored through `security -i` on stdin, never the arguments, which every account
+# can read with `ps` (GHSA-w8w5-9q5x-4v5p). `printf` is a bash builtin. Inside
+# double quotes `security -i` treats \ and " specially.
+PW="$(cat "$TMP/pw")"
+case "$PW" in *$'\n'*|*$'\r'*) echo "the password can't contain a line break"; exit 1 ;; esac
+q() { local v=${1//\\/\\\\}; v=${v//\"/\\\"}; printf '"%s"' "$v"; }
+printf 'add-generic-password -U -s macrdp -a %s -w %s /Library/Keychains/System.keychain\n' \
+    "$(q "$ME")" "$(q "$PW")" > "$TMP/pw.cmd"
+unset PW
 
 # Only listen where the user's macrdp listens, and keep H.264 if it uses it.
 cfg() { [ -f "$USER_CONFIG" ] && sed -n "s/^$1=//p" "$USER_CONFIG" | tail -1 | tr -d '"'; }
@@ -111,8 +120,11 @@ install -m 644 "$CERT" "$DEST/cert.pem"
 install -m 600 "$KEY" "$DEST/key.pem"
 chown -R root:wheel "$DEST"; chmod -R go-w "$DEST"
 install -m 644 -o root -g wheel "$TMP/plist" "$PLIST"
-security add-generic-password -U -s macrdp -a "$ME" -w "\$(cat "$TMP/pw")" /Library/Keychains/System.keychain
-rm -P "$TMP/pw"
+security -i < "$TMP/pw.cmd"
+# \`security -i\` exits 0 even when the command fails: check what was stored.
+security find-generic-password -s macrdp -a "$ME" -w /Library/Keychains/System.keychain \\
+    | tr -d '\n' | cmp -s - "$TMP/pw" || { echo "storing the password in the System keychain failed" >&2; exit 1; }
+rm -P "$TMP/pw" "$TMP/pw.cmd"
 echo installed
 EOF
 run_admin "$TMP/root.sh"
