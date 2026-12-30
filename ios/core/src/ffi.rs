@@ -14,6 +14,8 @@ pub type EventCallback = extern "C" fn(ctx: *mut c_void, kind: i32, a: u32, b: u
 pub const EVENT_CONNECTED: i32 = 1;
 pub const EVENT_FRAME: i32 = 2;
 pub const EVENT_DISCONNECTED: i32 = 3;
+pub const EVENT_AUDIO: i32 = 4;
+pub const EVENT_CLIPBOARD: i32 = 5;
 
 struct Ctx(*mut c_void);
 // SAFETY: the Swift side guarantees ctx stays valid until the DISCONNECTED event and
@@ -50,6 +52,8 @@ pub unsafe extern "C" fn mrc_connect(
                 cb(ctx.0, EVENT_CONNECTED, width.into(), height.into(), key.as_ptr());
             }
             Event::Frame => cb(ctx.0, EVENT_FRAME, 0, 0, std::ptr::null()),
+            Event::Audio(pcm) => cb(ctx.0, EVENT_AUDIO, pcm.len() as u32, 0, pcm.as_ptr().cast()),
+            Event::Clipboard(text) => cb(ctx.0, EVENT_CLIPBOARD, text.len() as u32, 0, text.as_ptr().cast()),
             Event::Disconnected { reason, retry } => {
                 let msg = CString::new(reason.replace('\0', " ")).unwrap_or_default();
                 cb(ctx.0, EVENT_DISCONNECTED, retry.into(), 0, msg.as_ptr());

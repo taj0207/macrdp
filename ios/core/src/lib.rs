@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
+use ironrdp::cliprdr::CliprdrClient;
+use ironrdp::cliprdr::pdu::{ClipboardFormatId, OwnedFormatDataResponse};
 use ironrdp::connector::{self, ConnectionResult, Credentials};
 use ironrdp::dvc::{DrdynvcClient, DvcClientProcessor, DvcMessage, DvcProcessor};
 use ironrdp::input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
@@ -19,6 +21,7 @@ use ironrdp::pdu::PduResult;
 use ironrdp::pdu::gcc::{ConnectionType, KeyboardType};
 use ironrdp::pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp::rdpsnd::client::Rdpsnd;
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
@@ -27,6 +30,9 @@ use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
 mod vt;
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 pub mod ffi;
+mod side;
+pub use side::pcm_format;
+use side::Side;
 
 pub struct Config {
     pub host: String,
@@ -46,6 +52,10 @@ pub enum Event {
     Connected { width: u16, height: u16, key: String },
     /// The shared frame changed; copy it out with [`Session::copy_frame`].
     Frame,
+    /// A piece of the Mac's sound, in [`pcm_format`].
+    Audio(Vec<u8>),
+    /// Text was copied on the Mac.
+    Clipboard(String),
     /// `retry`: the link broke (server restart, network change), so connecting again makes
     /// sense. False after a login failure or an orderly end such as another client taking over.
     Disconnected { reason: String, retry: bool },
@@ -254,8 +264,11 @@ fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_even
         inner: GraphicsPipelineClient::new(Box::new(ResetHandler(Arc::clone(&frame))), h264_decoder()),
         frame: Arc::clone(&frame),
     };
+    let (side_tx, side) = channel();
     let mut connector = connector::ClientConnector::new(connector_config(&config), client_addr)
-        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx));
+        .with_static_channel(DrdynvcClient::new().with_dynamic_channel(egfx))
+        .with_static_channel(Rdpsnd::new(Box::new(side::Sound::new(side_tx.clone()))))
+        .with_static_channel(CliprdrClient::new(Box::new(side::Clipboard::new(side_tx))));
 
     let mut framed = ironrdp_blocking::Framed::new(tcp);
     let should_upgrade = ironrdp_blocking::connect_begin(&mut framed, &mut connector).context("RDP negotiation")?;
@@ -285,13 +298,14 @@ fn run(config: Config, input: Receiver<Input>, frame: Arc<Mutex<Frame>>, on_even
 
     // Short read timeout = how often we look at the input queue while the link is quiet.
     framed.get_inner().0.sock.set_read_timeout(Some(Duration::from_millis(8)))?;
-    active_loop(result, framed, input, frame, on_event)
+    active_loop(result, framed, input, side, frame, on_event)
 }
 
 fn active_loop(
     result: ConnectionResult,
     mut framed: ironrdp_blocking::Framed<Tls>,
     input: Receiver<Input>,
+    side: Receiver<Side>,
     frame: Arc<Mutex<Frame>>,
     on_event: &EventFn,
 ) -> anyhow::Result<String> {
@@ -350,13 +364,36 @@ fn active_loop(
             Err(e) => return Err(anyhow::Error::new(e).context("connection lost")),
         }
 
-        // 3. Tell the UI when the picture changed.
+        // 3. Sound and clipboard.
+        for s in side.try_iter() {
+            let reply = match s {
+                Side::Audio(pcm) => {
+                    on_event(Event::Audio(pcm));
+                    continue;
+                }
+                Side::Text(text) => {
+                    on_event(Event::Clipboard(text));
+                    continue;
+                }
+                Side::AnnounceNothing => clipboard(&mut stage)?.initiate_copy(&[]),
+                Side::FetchText => clipboard(&mut stage)?.initiate_paste(ClipboardFormatId::CF_UNICODETEXT),
+                Side::Refuse => clipboard(&mut stage)?.submit_format_data(OwnedFormatDataResponse::new_error()),
+            };
+            let bytes = stage.process_svc_processor_messages(reply.map_err(|e| anyhow::anyhow!("clipboard: {e}"))?)?;
+            framed.write_all(&bytes).context("send")?;
+        }
+
+        // 4. Tell the UI when the picture changed.
         let seq = frame.lock().unwrap().seq;
         if seq != last_seq {
             last_seq = seq;
             on_event(Event::Frame);
         }
     }
+}
+
+fn clipboard(stage: &mut ActiveStage) -> anyhow::Result<&mut CliprdrClient> {
+    stage.get_svc_processor_mut::<CliprdrClient>().context("no clipboard channel")
 }
 
 /// Act on ActiveStage outputs; `Some(reason)` ends the session.
@@ -422,7 +459,7 @@ fn connector_config(c: &Config) -> connector::Config {
         enable_server_pointer: true,
         request_data: None,
         autologon: false,
-        enable_audio_playback: false,
+        enable_audio_playback: true,
         compression_type: None,
         pointer_software_rendering: true,
         multitransport_flags: None,

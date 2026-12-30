@@ -25,7 +25,7 @@ fn main() -> anyhow::Result<()> {
     );
 
     let start = Instant::now();
-    let mut frames = 0u32;
+    let (mut frames, mut sound, mut loudest) = (0u32, 0usize, 0u16);
     let deadline = start + Duration::from_secs(secs);
     let mut moved = false;
     while let Ok(e) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -38,6 +38,13 @@ fn main() -> anyhow::Result<()> {
                     session.send(Input::MouseMove { x: 100, y: 100 }); // exercise the input path
                 }
             }
+            Event::Audio(pcm) => {
+                sound += pcm.len();
+                let peak = pcm.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max();
+                loudest = loudest.max(peak.unwrap_or(0));
+            }
+            // The content stays off the terminal: it is the real clipboard.
+            Event::Clipboard(text) => println!("clipboard: {} characters", text.chars().count()),
             Event::KeyChanged(_) => unreachable!("no known_key given"),
             Event::Disconnected { reason: r, .. } => {
                 println!("disconnected: {r}");
@@ -49,6 +56,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
     println!("{frames} frame events in {:?}", start.elapsed());
+    println!("{:.1} s of sound, peak {loudest}", sound as f64 / (44_100.0 * 4.0));
 
     session.with_frame(|f| -> anyhow::Result<()> {
         let nonblack = f.rgba.chunks_exact(4).filter(|p| p[0] > 16 || p[1] > 16 || p[2] > 16).count();

@@ -12,16 +12,34 @@ final class RdpSession {
     /// Ended because the server's key is not `knownKey`; its fingerprint.
     var onKeyChanged: ((String) -> Void)?
 
+    /// Text copied on the Mac.
+    var onClipboard: ((String) -> Void)?
+    var sound: Bool // read on the session thread; a piece too many or too few is harmless
+    private let player: SoundPlayer
+
     private var handle: OpaquePointer?
     private var framePending = false // touched on main only
     private var context: CGContext?
 
-    init(host: String, port: UInt16, user: String, password: String, width: Int, height: Int, knownKey: String?) {
+    init(host: String, port: UInt16, user: String, password: String, width: Int, height: Int, knownKey: String?,
+         sound: Bool, player: SoundPlayer) {
+        self.sound = sound
+        self.player = player
         // The core holds this retain until it reports DISCONNECTED.
         let ctx = Unmanaged.passRetained(self).toOpaque()
         handle = mrc_connect(host, port, user, password, UInt16(width), UInt16(height), knownKey, { ctx, kind, a, _, msg in
             let me = Unmanaged<RdpSession>.fromOpaque(ctx!)
             let session = me.takeUnretainedValue()
+            if kind == Int32(MRC_EVENT_AUDIO) {
+                if session.sound, let msg { session.player.play(Data(bytes: msg, count: Int(a))) }
+                return
+            }
+            if kind == Int32(MRC_EVENT_CLIPBOARD) {
+                guard let msg else { return }
+                let text = String(decoding: UnsafeRawBufferPointer(start: msg, count: Int(a)), as: UTF8.self)
+                DispatchQueue.main.async { session.onClipboard?(text) }
+                return
+            }
             let text = msg.map { String(cString: $0) } ?? ""
             DispatchQueue.main.async {
                 switch Int(kind) {

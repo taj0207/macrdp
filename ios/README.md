@@ -45,6 +45,14 @@ Above it: sticky ⌘ ⌥ ⌃ ⇧, esc, tab, arrows and common ⌘ shortcuts.
 If the link breaks (app in the background, network change, the Mac going from its login window to the desktop) the app
 reconnects by itself for up to a minute. It does not after a failed login, or when another device takes the session over.
 
+**Macs**: the first screen lists your Macs. Tap one to connect, ⓘ to change it, swipe left to remove it. Passwords are
+in the iOS Keychain.
+
+**Sound** from the Mac plays on the phone, also when the ring switch is on silent; turn it off in the menu.
+
+**Clipboard**: text copied on the Mac can be pasted on the phone. What the Mac had copied before you connected is left
+out, so connecting never replaces what you copied on the phone. The other way, use Type Phone Clipboard in the menu.
+
 ## Which Mac it talks to
 
 macrdp's certificate is self-signed, so the app remembers each address's key at the first successful login. If another
@@ -55,7 +63,9 @@ certificate as the desktop, so going from one to the other does not set this off
 ## Not done yet
 
 - A server reactivation (for example on resize) drops the link; the app then reconnects.
-- Copying from the Mac to the phone, audio, built-in tsnet, a list of saved Macs.
+- Images and files over the clipboard, built-in tsnet. A Mac reached both at home and over Tailscale needs two entries.
+- Sound is uncompressed (1.4 Mbit/s while something plays, nothing during silence). macrdp can send AAC (`ENABLE_AAC=1`);
+  the app cannot decode it yet.
 - H.265 between this app and macrdp, to use less bandwidth than today's H.264 (AVC420). Next in line if the picture path is
   worked on; both ends need it, and other RDP clients would stay on H.264. The saving is not measured yet.
 - Windows hosts: they connect, but the picture is garbled. Not planned for now. From reading the code (not tested), the

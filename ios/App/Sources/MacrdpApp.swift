@@ -1,5 +1,5 @@
-import Security
 import SwiftUI
+import UniformTypeIdentifiers
 
 @main
 struct MacrdpApp: App {
@@ -12,69 +12,93 @@ struct MacrdpApp: App {
     }
 }
 
-struct Saved: Codable, Equatable {
-    var host = ""
-    var port = "3389"
-    var user = ""
-}
-
 final class AppModel: ObservableObject {
-    enum Phase: Equatable { case form, connecting, connected, reconnecting, failed(String), keyChanged(String, Saved) }
-    enum Screen: String { case mirror, phone }
+    enum Phase: Equatable { case list, connecting, connected, reconnecting, failed(String), keyChanged(String, Mac) }
 
-    @Published var saved: Saved
-    @Published var phase = Phase.form
+    @Published private(set) var macs = MacStore.load() { didSet { MacStore.save(macs) } }
+    @Published var phase = Phase.list
+    /// The Mac being connected to, or the last one.
+    private(set) var current: Mac?
+    @Published var sound = UserDefaults.standard.object(forKey: "sound") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(sound, forKey: "sound")
+            session?.sound = sound
+            if !sound { player.stop() }
+        }
+    }
     @Published var mode = TouchMode.trackpad { didSet { surface.mode = mode } }
     let surface = RemoteSurface()
+    private let player = SoundPlayer()
     private var session: RdpSession?
     private var password = ""
     private var retryUntil = Date.distantPast
 
     init() {
-        let data = UserDefaults.standard.data(forKey: "saved")
-        saved = data.flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } ?? Saved()
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.becameActive()
         }
     }
 
-    func connect(password: String) {
-        UserDefaults.standard.set(try? JSONEncoder().encode(saved), forKey: "saved")
-        Keychain.set(password, for: saved)
-        self.password = password
-        phase = .connecting
-        open()
+    /// Add a Mac, or change the one with the same id.
+    func save(_ mac: Mac, password: String) {
+        if let i = macs.firstIndex(where: { $0.id == mac.id }) {
+            let old = macs[i]
+            macs[i] = mac
+            forgetPassword(of: old)
+        } else {
+            macs.append(mac)
+        }
+        Keychain.set(password, for: mac)
     }
 
-    private func open() {
+    func remove(at offsets: IndexSet) {
+        let gone = offsets.map { macs[$0] }
+        macs.remove(atOffsets: offsets)
+        gone.forEach(forgetPassword)
+    }
+
+    private func forgetPassword(of mac: Mac) {
+        if !macs.contains(where: { Keychain.account($0) == Keychain.account(mac) }) { Keychain.remove(for: mac) }
+    }
+
+    func connect(_ mac: Mac, password: String) {
+        current = mac
+        self.password = password
+        phase = .connecting
+        open(mac)
+    }
+
+    private func open(_ mac: Mac) {
         // Mirroring: ask for a MacBook-shaped picture, big enough to stay sharp when zoomed in.
         // Phone-sized: a desktop shaped like this device held sideways, 1.5 Mac pixels per iOS point
         // so text is readable without zooming (macrdp sizes its virtual display to this request).
         var w = 1920, h = 1248
-        if UserDefaults.standard.string(forKey: "screen") == Screen.phone.rawValue {
+        if mac.screen == .phone {
             let b = UIScreen.main.bounds
             w = min(Int(max(b.width, b.height) * 1.5) & ~1, 2560)
             h = min(Int(min(b.width, b.height) * 1.5) & ~1, 1600)
         }
-        let mac = saved // the form stays editable while connecting
-        let s = RdpSession(host: saved.host.trimmingCharacters(in: .whitespaces), port: UInt16(saved.port) ?? 3389,
-                           user: saved.user, password: password, width: w, height: h, knownKey: KnownMacs.key(for: mac))
+        let s = RdpSession(host: mac.host.trimmingCharacters(in: .whitespaces), port: UInt16(mac.port) ?? 3389,
+                           user: mac.user, password: password, width: w, height: h, knownKey: KnownMacs.key(for: mac),
+                           sound: sound, player: player)
         s.onConnected = { [weak self] key in
             guard let self, self.session === s else { return }
             KnownMacs.set(key, for: mac)
             self.phase = .connected
         }
+        s.onClipboard = { text in
+            // localOnly: Universal Clipboard would send it straight back to the Mac.
+            UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])
+        }
         s.onFrame = { [weak self] in self?.surface.render() }
         s.onDisconnected = { [weak self] reason, linkBroke in
             guard let self, self.session === s else { return }
-            self.session = nil
-            self.surface.session = nil
+            self.ended()
             self.lost(reason, linkBroke)
         }
         s.onKeyChanged = { [weak self] key in
             guard let self, self.session === s else { return }
-            self.session = nil
-            self.surface.session = nil
+            self.ended()
             self.phase = .keyChanged(key, mac)
         }
         session = s
@@ -82,11 +106,17 @@ final class AppModel: ObservableObject {
     }
 
     /// The user says the changed Mac is theirs.
-    func trust(_ key: String, _ mac: Saved) {
+    func trust(_ key: String, _ mac: Mac) {
         KnownMacs.set(key, for: mac)
-        saved = mac
         phase = .connecting
-        open()
+        open(mac)
+    }
+
+    private func ended() {
+        session?.sound = false // pieces still on their way would start the player again
+        session = nil
+        surface.session = nil
+        player.stop()
     }
 
     /// The Mac's screen was up and the link broke (app was in the background, Wi-Fi changed, the Mac
@@ -99,8 +129,8 @@ final class AppModel: ObservableObject {
         }
         phase = .reconnecting
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self, self.phase == .reconnecting, self.session == nil else { return }
-            self.open()
+            guard let self, self.phase == .reconnecting, self.session == nil, let mac = self.current else { return }
+            self.open(mac)
         }
     }
 
@@ -111,10 +141,9 @@ final class AppModel: ObservableObject {
 
     func disconnect() {
         surface.showKeyboard(false)
-        phase = .form
+        phase = .list
         let old = session
-        session = nil
-        surface.session = nil
+        ended()
         old?.close()
     }
 }
@@ -127,74 +156,18 @@ struct RootView: View {
         case .connected, .reconnecting:
             RemoteScreen(model: model)
         default:
-            ConnectForm(model: model)
-        }
-    }
-}
-
-struct ConnectForm: View {
-    @ObservedObject var model: AppModel
-    @State private var password = ""
-    @AppStorage("screen") private var screen = AppModel.Screen.mirror
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Mac") {
-                    TextField("Address (192.168.1.10 or 100.x.x.x)", text: $model.saved.host)
-                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
-                    TextField("Port", text: $model.saved.port).keyboardType(.numberPad)
-                }
-                Section("Mac account") {
-                    TextField("User name", text: $model.saved.user)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    SecureField("Password", text: $password)
-                }
-                Section {
-                    Picker("Screen", selection: $screen) {
-                        Text("Same as the Mac").tag(AppModel.Screen.mirror)
-                        Text("Sized for this device").tag(AppModel.Screen.phone)
+            MacList(model: model)
+                .onAppear {
+                    #if DEBUG
+                    // Test hook: SIMCTL_CHILD_MRC_HOST / _USER / _PASSWORD connect at launch.
+                    let env = ProcessInfo.processInfo.environment
+                    if let host = env["MRC_HOST"], let user = env["MRC_USER"], let pw = env["MRC_PASSWORD"], model.phase == .list {
+                        let mac = Mac(host: host, port: env["MRC_PORT"] ?? "3389", user: user)
+                        KnownMacs.set(nil, for: mac) // each test run is a first connection
+                        model.connect(mac, password: pw)
                     }
-                } footer: {
-                    Text("Sized for this device needs VIRTUAL_DISPLAY=1 on the Mac.")
+                    #endif
                 }
-                Section {
-                    Button {
-                        model.connect(password: password)
-                    } label: {
-                        HStack {
-                            Text(model.phase == .connecting ? "Connecting…" : "Connect")
-                            if model.phase == .connecting { Spacer(); ProgressView() }
-                        }
-                    }
-                    .disabled(model.saved.host.isEmpty || model.saved.user.isEmpty || password.isEmpty || model.phase == .connecting)
-                }
-                if case .failed(let reason) = model.phase {
-                    Section("Disconnected") { Text(reason).foregroundStyle(.red).font(.footnote) }
-                }
-                if case .keyChanged(let key, let mac) = model.phase {
-                    Section {
-                        Button("Trust It and Connect", role: .destructive) { model.trust(key, mac) }
-                    } header: {
-                        Text("This may not be your Mac")
-                    } footer: {
-                        Text("The computer at \(mac.host) is not the one you connected to before, so your password was not sent. Trust it only if you know why it changed, for example macrdp was reinstalled from scratch or this address now belongs to another Mac of yours.")
-                    }
-                }
-            }
-            .navigationTitle("macrdp")
-        }
-        .onAppear {
-            password = Keychain.get(for: model.saved) ?? ""
-            #if DEBUG
-            // Test hook: SIMCTL_CHILD_MRC_HOST / _USER / _PASSWORD connect at launch.
-            let env = ProcessInfo.processInfo.environment
-            if let host = env["MRC_HOST"], let user = env["MRC_USER"], let pw = env["MRC_PASSWORD"], model.phase == .form {
-                model.saved = Saved(host: host, port: env["MRC_PORT"] ?? "3389", user: user)
-                KnownMacs.set(nil, for: model.saved) // each test run is a first connection
-                model.connect(password: pw)
-            }
-            #endif
         }
     }
 }
@@ -244,6 +217,7 @@ struct RemoteScreen: View {
                     }
                 }
                 Section {
+                    Toggle("Sound", systemImage: "speaker.wave.2", isOn: $model.sound)
                     Button("Zoom In / Out", systemImage: "plus.magnifyingglass") { model.surface.toggleZoom() }
                     Picker("Touch", selection: $model.mode) {
                         Label("Trackpad", systemImage: "rectangle.and.hand.point.up.left").tag(TouchMode.trackpad)
@@ -297,6 +271,9 @@ struct HelpSheet: View {
                     Label("Three fingers up: Mission Control", systemImage: "rectangle.3.group")
                     Label("Three fingers left or right: switch space", systemImage: "arrow.left.and.right")
                 }
+                Section("Clipboard") {
+                    Label("Text you copy on the Mac can be pasted on this device", systemImage: "doc.on.clipboard")
+                }
                 Section("Keyboard") {
                     Label("⌘ ⌥ ⌃ ⇧ stay on for the next key", systemImage: "command")
                 }
@@ -304,36 +281,5 @@ struct HelpSheet: View {
             .navigationTitle("Gestures")
         }
         .presentationDetents([.medium])
-    }
-}
-
-/// The key fingerprint each address showed at its first successful login.
-enum KnownMacs {
-    private static func name(_ s: Saved) -> String { "key \(s.host.trimmingCharacters(in: .whitespaces).lowercased()):\(s.port)" }
-    static func key(for s: Saved) -> String? { UserDefaults.standard.string(forKey: name(s)) }
-    static func set(_ key: String?, for s: Saved) { UserDefaults.standard.set(key, forKey: name(s)) }
-}
-
-/// Passwords live in the iOS Keychain, one per user@host.
-enum Keychain {
-    private static func query(_ s: Saved) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "macrdp-mobile",
-         kSecAttrAccount as String: "\(s.user)@\(s.host):\(s.port)"]
-    }
-
-    static func set(_ password: String, for s: Saved) {
-        SecItemDelete(query(s) as CFDictionary)
-        var q = query(s)
-        q[kSecValueData as String] = Data(password.utf8)
-        q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        SecItemAdd(q as CFDictionary, nil)
-    }
-
-    static func get(for s: Saved) -> String? {
-        var q = query(s)
-        q[kSecReturnData as String] = true
-        var out: AnyObject?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
-        return String(data: d, encoding: .utf8)
     }
 }
