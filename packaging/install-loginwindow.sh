@@ -105,6 +105,8 @@ cat > "$TMP/plist" <<EOF
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
+  <!-- Without this launchd delays its timers (docs/macos-gotchas.md). -->
+  <key>ProcessType</key><string>Interactive</string>
   <key>StandardErrorPath</key><string>/Library/Logs/macrdp-loginwindow.err.log</string>
 </dict>
 </plist>
