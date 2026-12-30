@@ -9,19 +9,21 @@ src/auth_guard.rs Connection-level auth hardening (Tier 1.2): per-source-IP
                   platform-independent AuthGuardCore (decide/record_outcome, time
                   passed in for deterministic tests) + the ConnectionHandler
                   adapter (AuthGuardHandler) for the single-process serve path.
-                  On by default, loopback-exempt, env-tunable (MACRDP_CONN_GUARD /
-                  MACRDP_GUARD_* / MACRDP_AUDIT_LOG), zero vendored divergence
-                  (reuses ironrdp-server's existing ConnectionHandler seam).
-                  Lockout is heuristic (errored/short ⇒ failure, clean long
-                  session resets) so a benign disconnect never locks anyone out.
-src/sck_stream.rs SCStream wrapper whose next() ends when macOS stops the stream
+                  On by default, loopback-exempt (bound to loopback, no relay), env-tunable (MACRDP_CONN_GUARD /
+                  MACRDP_GUARD_* / MACRDP_AUDIT_LOG), through ironrdp-server's
+                  ConnectionHandler seam. The lockout counts refused NLA logons
+                  (on_authenticated_from, fork divergence 38, which carries the
+                  client's address), takeover attempts included; only an
+                  accepted logon resets it.
+src/sck_stream.rs audio SCStream wrapper whose next() ends when macOS stops the stream
 src/capture.rs    ScreenCaptureKit → BgrA32 BitmapUpdate, dirty-rect driven
 src/cursor.rs     NSCursor → RGBAPointer, hashed for change detection
 src/input.rs      RDP scancodes/mouse PDUs → CGEvent synthesis (US ANSI by
                   default; non-US via src/keyboard_layout.rs),
                   per-side modifier state with NX_DEVICE bits, Caps Lock
                   toggle, AX-driven symbolic-hotkey workarounds
-                  (Cmd+Tab app cycle, Cmd+` window cycle, Spotlight,
+                  (Cmd+Tab app cycle, Cmd+` window cycle, Spotlight (also
+                  Option+Space with --alt-space-spotlight),
                   screencapture) since WindowServer's symbolic-hotkey
                   dispatcher won't fire for CGEventPost. The Cmd+Tab cycle
                   (also Option+Tab with --alt-tab-switch), and the Cmd+`
@@ -97,7 +99,8 @@ src/rdpdr/        RDPDR drive redirection — the macrdp side of the server-side
                   mount (MacRdpdrHandler keeps a HashMap<device_id, Surface>).
                   Surface::Drop unmounts on disconnect. smartcard.rs: the
                   smart-card bridge (--enable-smartcard-redirection). When a
-                  Smartcard device is announced, binds 127.0.0.1:40242 and serves
+                  Smartcard device is announced, binds the Unix socket
+                  ~/Library/Application Support/macrdp/scard.sock and serves
                   macrdp's own PC/SC IFD handler (ifd-handler/ cdylib, loaded by
                   com.apple.ifdreader), mapping its POWER_ON/OFF/TRANSMIT/PRESENCE
                   protocol to RdpdrHandle::scard_* (MS-RDPESC) calls on the
@@ -158,7 +161,7 @@ src/virtual_display/    Opt-in headless display via undocumented
                         private_api.rs (the maintenance boundary —
                         when Apple changes the API in a future macOS,
                         update only that file).
-src/h264.rs       EGFX/H.264 video pipeline (opt-in via --enable-h264).
+src/h264.rs       EGFX/H.264 video pipeline (default; off with --no-h264).
                   Bridges the VideoToolbox encoder (src/videotoolbox.rs) to
                   upstream's GraphicsPipelineServer: per SCK frame, encode →
                   non-blocking drain → AVC420 (Annex-B framing) → DRDYNVC →
@@ -177,9 +180,9 @@ src/multitransport.rs  macrdp-side RDP UDP multitransport provider
                   default OFF). Thin: a MacMultitransport that tells the
                   vendored server to offer reliable UDP (UdpFecR). The transport
                   itself (RDPEUDP state machine + RDPEUDP2/EMT codecs) is the
-                  sans-I/O vendor/ironrdp-rdpeudp crate; the UDP listener + rustls
+                  sans-I/O vendor/macrdp-rdpeudp crate; the UDP listener + rustls
                   TLS + MS-RDPEMT tunnel + DYNVC Soft-Sync EGFX migration live in
-                  vendored ironrdp-server (src/multitransport/, divergence (12))
+                  vendored ironrdp-server (src/mt/, divergence (12))
                   + vendored ironrdp-dvc (Soft-Sync codec). main.rs binds the
                   listener on the TCP address/port and wires the cookie registry +
                   the server↔listener tunnel handoff. EGFX-over-UDP rendering is
@@ -212,6 +215,14 @@ src/reaper.rs     Startup reaper — on launch, sweeps leftovers from a PRIOR ma
                   DEAD-pid, non-self dirs are reaped, so it's safe with another
                   instance live. Called once from async_main on a detached thread
                   (a stale umount can't block startup).
+src/auth_status.rs What a startup credential failure does (#266): headless, the
+                  server waits instead of exiting (no KeepAlive restart loop of
+                  failed logins), writes `auth-status` beside config.env for
+                  the controller, and re-reads the password every 30 s,
+                  re-checking only a changed one; interactive, it exits. Pure,
+                  unit-tested should_park / should_check + the status-file
+                  contract (no-password / wrong-password).
+                  MACRDP_PARK_ON_AUTH_FAILURE=0/1 overrides.
 src/health.rs     Health-check watchdog (Tier 2.5) — turns a hung-but-alive
                   process into a clean exit so launchd KeepAlive restarts a fresh
                   one (KeepAlive only
@@ -299,42 +310,14 @@ audioplugin/      "macrdp Microphone" — a CoreAudio AudioServerPlugIn (C, no X
                   docs/macos-gotchas.md (5).
 build.rs          Bakes Xcode Swift-runtime rpath into the final binary
 
-vendor/ironrdp-server/    Local fork of ironrdp-server 0.10.0, pulled in via
-                          [patch.crates-io] in Cargo.toml. The live
-                          divergences (audio-lag tracker, resize-stall
-                          resync, per-batch dispatch priority, SuppressOutput
-                          handling, NSCodec encoder, opt-in QOI Rgb
-                          workaround, honor-client-desktop-size plumbing)
-                          are documented in
-                          vendor/ironrdp-server/CLAUDE.md — that nested
-                          memory loads when you work in the fork. Keep the
-                          vendor dir until all of those are upstreamed AND
-                          released.
-
-vendor/ironrdp-acceptor/  Local fork of ironrdp-acceptor 0.8.0 (added
-                          2026-06-12, same upstream rev as the git pins).
-                          Two divergences: (1) honor_client_desktop_size —
-                          adopt the client's requested desktop size from its
-                          GCC Client Core Data BEFORE Demand Active, which
-                          is what powers the default client-resolution
-                          auto-adopt (--no-client-resolution opts out); and
-                          (2) expose the client's keyboard-layout id (KLID)
-                          from the same core data on AcceptorResult, which
-                          powers default non-US keyboard auto-detect (the
-                          vendor server publishes it; input.rs auto-selects
-                          the layout). See vendor/ironrdp-acceptor/CLAUDE.md
-                          and the client-resolution / keyboard-layout quirk
-                          notes for why these can't be done from server code.
-
-vendor/ironrdp-rdpdr/     Local fork of ironrdp-rdpdr 0.5.0 (added 2026-06-16,
-                          same upstream rev). Upstream is client-only
-                          (SvcClientProcessor); the fork adds the
-                          server-direction decode halves the PDUs lack
-                          (ClientName/DeviceListAnnounce/DeviceAnnounceHeader)
-                          so a server can read what the client sends. The
-                          server-side RdpdrServer processor itself lives in
-                          vendor/ironrdp-server/src/rdpdr.rs. See
-                          vendor/ironrdp-rdpdr/CLAUDE.md.
+(vendor/ironrdp-{server,acceptor,rdpdr,dvc}/
+                          DE-VENDORED 2026-11-20 (#225). The four forks are now
+                          clintcan/IronRDP, branch `macrdp-fc998f1c`: upstream
+                          fc998f1c plus one commit per divergence (earlier pins:
+                          `macrdp-79e763a0`, and before it `macrdp` on e258f6a0).
+                          Cargo.toml takes every
+                          ironrdp-* crate from that branch at one rev. The
+                          divergence logs are in docs/ironrdp-divergences.md.
 
 (vendor/ironrdp-rdpeusb/  DE-VENDORED at the a5d1c682 pin bump (v0.9.5, 2026-08-06).
                           The lenient UsbDeviceCaps decode (USB 3.x SupportedUsbVer +
@@ -347,25 +330,17 @@ vendor/ironrdp-rdpdr/     Local fork of ironrdp-rdpdr 0.5.0 (added 2026-06-16,
                           PDU-layer fork went away. If you're seeing this in a stale
                           checkout, the dir isn't missing — it stopped existing.)
 
-vendor/ironrdp-rdpeudp/   NEW sans-I/O crate (added 2026-06-25) for RDP UDP
+vendor/macrdp-rdpeudp/   NEW sans-I/O crate (added 2026-06-25) for RDP UDP
                           multitransport (--enable-udp-multitransport, feature
                           `multitransport`, default OFF). No sockets/tokio: PDU
                           codecs for RDPEUDP v1 (pdu.rs, big-endian) + RDPEUDP2
                           (eudp2.rs) + the MS-RDPEMT tunnel PDUs (emt.rs), and the
                           reliable transport state machine (state.rs: handshake +
                           in-order dedup delivery + cumulative-ACK + RTO retransmit)
-                          driven by the listener. Candidate for upstream. See
-                          vendor/ironrdp-rdpeudp/CLAUDE.md.
-
-vendor/ironrdp-dvc/       Local fork of ironrdp-dvc 0.5.0 (added 2026-06-26, 4th
-                          fork). Adds the server-direction MS-RDPEDYC **Soft-Sync**
-                          codec (SoftSyncRequest/Response PDUs + the client
-                          Soft-Sync-Response decode arm) so the server can move a
-                          DVC (EGFX) onto the UDP tunnel and not tear down on the
-                          client's reply. Patch wiring is TWO-SIDED (it's a path dep
-                          of the git-pinned ironrdp crates) — see its CLAUDE.md.
-                          Soft-Sync rides drdynvc on the MAIN TCP connection; only
-                          channel data after the switch rides the UDP tunnel.
+                          driven by the listener. Renamed from ironrdp-rdpeudp at
+                          the e258f6a0 bump (upstream now ships its own crate of
+                          that name, unused here). See
+                          vendor/macrdp-rdpeudp/CLAUDE.md.
 
 (vendor/ironrdp-egfx/     DELETED 2026-05-25. The CapabilitySet::decode
                           tolerance fix was merged upstream as PR #1298
@@ -391,6 +366,7 @@ Cross-cutting:
 - **Auth** at startup: `--username` (defaults to `$USER`) + interactive password prompt → PAM `checkpw` service → set as the static credential ironrdp_server checks per-connection. `--skip-auth` bypasses for dev.
 - **Session model** — by default macrdp attaches to the console session of the logged-in user (single session, mirrors the primary panel). With `--virtual-display --width W --height H`, the server instead allocates a headless `CGVirtualDisplay` and serves *that*; the local Mac screen is untouched and the remote sees its own desktop at the requested resolution. The CG-side display is owned by `main()`'s scope, registered via `[CGVirtualDisplay initWithDescriptor:]` + `applySettings:`, and torn down on normal exit (signal-driven `std::process::exit(0)` skips Drop, but macOS reaps the registration when the owning process dies). Capture / input / cursor all parameterize on `(displayID, origin_pts, size_pts)` so they target the right surface regardless of which path is in effect.
 - **Process model — single-process.** One `macrdp` process does everything (accept → capture/encode/serve) for the lifetime of the server. Under launchd it IS the job (KeepAlive watches it). It owns all persistent state directly: the virtual display, headless blanking (`--capture-primary`/`--detach-primary`, engaged on first connect, process-scoped so it auto-restores on process death), `caffeinate`, and the app-switcher HUD helper. (An earlier `--fork-workers` model that fork+exec'd a fresh worker process per connection — xrdp's model, to dodge mstsc's EGFX reconnect-blank — was removed once the server learned to self-heal that blank in place via a bare core Deactivation–Reactivation; see the H.264 reconnect-blank quirk.)
+- **Threads — the RDP server runs on the main thread.** `main` builds a multi-thread tokio runtime and runs `async_main` with `block_on`, which polls it on the calling thread, and `async_main` awaits the server (`server.serve()`, on the TCP listener in `src/tcp_drop.rs` or, with `--relay-socket`, on the one in `src/relay_socket.rs`) directly. The IronRDP fork never spawns per connection (its server state is `Rc`-based), so the accept loop, every client loop (socket writes and `dispatch_audio` included), the input handler, capture's `next_update`, and the channel callbacks all run on the main thread; only tasks spawned onto the runtime (and dedicated threads such as audio capture and `egfx-ship`) run elsewhere. Consequence: **any synchronous call there that never returns stops every session and every new connection** (a hung Accessibility call, a stuck display reconfiguration). That's the likely cause of a two-hour freeze on 2026-12-16. Guards since #401: a heartbeat beside the server future that the health watchdog checks (`src/health.rs`; a stuck thread ends in a restart with a stack sample in `~/Library/Logs/macrdp-stall-*.txt`), a process-wide 1 s Accessibility timeout, and 15 s limits on the display helper processes. New code on the server path must not block for long; put slow OS calls on their own thread, as the app switcher's activation does (a latest-wins slot) and the Cmd+` / Cmd+Space hotkeys do (an ordered queue, `spawn_ordered_worker` in `input.rs`; the input path waits up to 150 ms for each press so the keys after it keep their order, and a press that waited over 1 s behind a slow app is dropped rather than taking focus late). Still on the server thread: the Ctrl→Cmd remap's front-app check, and the switcher's front-app lookup and process scan when a session starts.
 - **Signal handling** — `main.rs` spawns a task that awaits SIGINT/SIGTERM and `std::process::exit(0)`s. Without it, ScreenCaptureKit's framework threads can leave the process unkillable by Ctrl-C once an SCStream is active.
 - **Audio rate** — SCK only supports 8/16/24/48 kHz, so capture is at 48 kHz, but `src/audio.rs` resamples to 44.1 kHz via `rubato` before sending. The 44.1 kHz output is **empirically load-bearing** — the earlier 48 kHz feed produced a ~20% sustained over-feed and multi-second audio backlogs on mstsc, and switching to 44.1 fixed it — but the originally-documented mechanism ("the client plays directly without internal resampling") was checked against Microsoft's Core Audio docs (2026-07-18) and doesn't hold in general: modern Windows resamples *every* shared-mode stream to the endpoint's configured mix format (frequently 48 kHz) regardless, so the honest explanation for the historical backlog is a rate-accounting/pacing mismatch in the old 48 kHz path, not avoided resampling. Don't revert to 48 kHz without re-testing the mstsc backlog; don't cite "no client resampling" as the reason. The advertised RDPSND `AudioFormat` is 44.1 kHz / 2 ch / 16-bit.
 - **Single capture loop** — `MacRdpsnd` (the audio factory) holds an `Arc<AtomicU64>` generation counter shared with every backend it builds. Each `start()` claims a fresh generation; older capture loops observe the bump on their next iteration and exit. Without this, an mstsc cert-prompt reconnect leaves the first capture loop running while the second starts, both feeding the shared event channel → ~2× audio reaching the client.

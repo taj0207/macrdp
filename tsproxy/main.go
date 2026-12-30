@@ -1,6 +1,6 @@
 // tsproxy joins a tailnet as its own node (tsnet, userspace — no system VPN,
 // no admin rights) and relays RDP connections arriving on the tailnet to a
-// local macrdp started with --trust-proxy-header. Each relayed connection is
+// local macrdp started with --relay-socket. Each relayed connection is
 // prefixed with a PROXY protocol v2 header carrying the real peer address and
 // the measured tailnet RTT, so macrdp's auth guard, audit log and link-aware
 // video logic see the real client instead of 127.0.0.1.
@@ -33,9 +33,9 @@ import (
 )
 
 const (
-	// macrdp drops a loopback connection whose header hasn't arrived within
-	// 500 ms (PROXY_HEADER_TIMEOUT), so all slow work (ping, whois) happens
-	// BEFORE dialing it.
+	// macrdp drops a relayed connection whose header hasn't arrived within a few
+	// seconds (HEADER_TIMEOUT), so all slow work (ping, whois) happens BEFORE
+	// dialing it.
 	pingTimeout  = 1500 * time.Millisecond
 	whoisTimeout = time.Second
 	dialTimeout  = 3 * time.Second
@@ -44,7 +44,7 @@ const (
 func main() {
 	hostname := flag.String("hostname", defaultHostname(), "tailnet node name")
 	port := flag.Int("port", 3389, "port to listen on, on the tailnet (3389 = mstsc default, no port to type)")
-	target := flag.String("target", "127.0.0.1:3389", "local macrdp address (must run with --trust-proxy-header)")
+	target := flag.String("target", defaultTarget(), "macrdp's relay socket (macrdp must run with --relay-socket)")
 	stateDir := flag.String("state-dir", defaultStateDir(), "where the node's identity and login state are kept")
 	controlURL := flag.String("control-url", "", "coordination server (empty = Tailscale; set for Headscale)")
 	verbose := flag.Bool("verbose", false, "log tsnet internals")
@@ -121,7 +121,7 @@ func relay(ctx context.Context, lc *local.Client, conn net.Conn, target string) 
 	rtt, path := measureRTT(ctx, lc, src.Addr())
 	who := describePeer(ctx, lc, src)
 
-	up, err := net.DialTimeout("tcp", target, dialTimeout)
+	up, err := net.DialTimeout("unix", target, dialTimeout)
 	if err != nil {
 		log.Printf("%s (%s): macrdp at %s unreachable: %v", src, who, target, err)
 		return
@@ -201,10 +201,14 @@ func defaultHostname() string {
 	return h + "-rdp"
 }
 
-func defaultStateDir() string {
+func defaultStateDir() string { return inSupportDir("tsnet") }
+
+func defaultTarget() string { return inSupportDir("relay.sock") }
+
+func inSupportDir(name string) string {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return "tsnet-state"
+		return name
 	}
-	return filepath.Join(home, "Library", "Application Support", "macrdp", "tsnet")
+	return filepath.Join(home, "Library", "Application Support", "macrdp", name)
 }

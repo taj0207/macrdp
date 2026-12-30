@@ -7,7 +7,7 @@
 //! ship via `RdpsndServerMessage::Wave`.
 
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicU64, Ordering},
     Arc, Mutex,
 };
 
@@ -41,11 +41,10 @@ pub struct MacRdpsnd {
     /// Dedicated bounded channel for Wave PDUs. Set by ironrdp-server
     /// via `set_audio_sender`. When present, the capture loop sends
     /// every Wave directly here, bypassing the unified `ServerEvent`
-    /// stream. The server's `dispatch_audio` task is the sole consumer,
-    /// independent of the inbound-PDU and outbound-event dispatch
-    /// branches that share `Mutex<Self>` — so a sustained inbound
-    /// cliprdr stream (e.g., large `--lazy-paste` Windows→Mac transfer)
-    /// no longer starves audio output.
+    /// stream. The server reads it in its own arm of the connection's
+    /// select loop, so a sustained inbound cliprdr stream (e.g., large
+    /// `--lazy-paste` Windows→Mac transfer) or a backlog of other server
+    /// events does not starve audio output.
     audio_sender: AudioSender,
     // Monotonic capture-loop generation, shared with every backend this
     // factory builds. mstsc's cert-prompt reconnect makes ironrdp build a
@@ -57,7 +56,7 @@ pub struct MacRdpsnd {
     /// Shared "client minimized / SuppressOutput" flag, same Arc the
     /// vendor server flips and capture.rs reads. `None` disables the
     /// audio mute (e.g., test/Linux-stub builds without server plumbing).
-    display_suppressed: Option<Arc<AtomicBool>>,
+    display_suppressed: Option<crate::capture::SuppressedFlag>,
     /// When true (default) and `display_suppressed` is set, the capture
     /// loop stops emitting Wave PDUs while the client is minimized so
     /// the client's audio renderer drains naturally. Pass
@@ -82,7 +81,7 @@ pub struct MacRdpsnd {
 
 impl MacRdpsnd {
     pub fn new(
-        display_suppressed: Option<Arc<AtomicBool>>,
+        display_suppressed: Option<crate::capture::SuppressedFlag>,
         mute_on_minimize: bool,
         enable_aac: bool,
         aac_bitrate: u32,
@@ -186,7 +185,7 @@ struct MacRdpsndBackend {
     formats: Vec<AudioFormat>,
     /// Shared with the vendor server's SuppressOutput handler — see
     /// [`MacRdpsnd::display_suppressed`].
-    display_suppressed: Option<Arc<AtomicBool>>,
+    display_suppressed: Option<crate::capture::SuppressedFlag>,
     /// Default-on opt-out via `--no-mute-on-minimize`.
     mute_on_minimize: bool,
     /// Target AAC bitrate (bits/sec); only consulted when the negotiated
@@ -318,20 +317,29 @@ fn boost_audio_qos() {
         let _ = pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
     }
 }
-
-/// The content filter for the display as it is now; a filter made before a
-/// display change can no longer start a stream.
 #[cfg(target_os = "macos")]
-async fn display_filter(
+/// The content filter the audio stream captures through, bound to the display
+/// the video captures (see the comment inside). Rebuilt on a rebind
+/// ([`crate::REBIND_AUDIO`]): a filter made before a re-mode can leave the
+/// stream delivering only zeros.
+async fn audio_filter(
     target_display_id: Option<u32>,
 ) -> anyhow::Result<screencapturekit::prelude::SCContentFilter> {
-    use anyhow::{anyhow, Context};
-    use screencapturekit::async_api::AsyncSCShareableContent;
+    use anyhow::Context;
     use screencapturekit::prelude::SCContentFilter;
-
-    let content = AsyncSCShareableContent::get()
+    // Audio can start before video. Do not let it independently trigger
+    // ScreenCaptureKit's permission prompt on each reconnect.
+    anyhow::ensure!(
+        crate::permissions::screen_allowed(),
+        "Screen Recording permission is not granted"
+    );
+    let content = crate::capture::shareable_content_for_displays()
         .await
-        .map_err(|e| anyhow!("SCShareableContent for audio: {e:?}"))?;
+        .map_err(|e| {
+            crate::capture::screen_recording_denied(anyhow::anyhow!(
+                "SCShareableContent for audio: {e:?}"
+            ))
+        })?;
     let displays = content.displays();
     // Bind to the SAME display the video path captures. With --detach-primary /
     // --capture-primary the physical primary is disabled/captured once a client
@@ -339,6 +347,7 @@ async fn display_filter(
     // killed the stream's content source — audio cut out, or the restart loop
     // thrashed it in and out. The virtual display survives both, so follow it.
     // Falls back to the first display if the id isn't enumerated (transient).
+    let target_display_id = target_display_id.map(crate::virtual_display::current_id);
     let display = match target_display_id {
         Some(id) => displays
             .iter()
@@ -373,35 +382,39 @@ async fn capture_loop(
     audio_sender: AudioSender,
     generation: Arc<AtomicU64>,
     my_gen: u64,
-    display_suppressed: Option<Arc<AtomicBool>>,
+    display_suppressed: Option<crate::capture::SuppressedFlag>,
     mute_on_minimize: bool,
     use_aac: bool,
     aac_bitrate: u32,
     target_display_id: Option<u32>,
 ) -> anyhow::Result<()> {
+    use crate::sck_stream::SckStream;
     use anyhow::{anyhow, Context};
     use rubato::Resampler;
-    use screencapturekit::prelude::{SCStreamConfiguration, SCStreamOutputType};
+    use screencapturekit::prelude::{CMTime, SCStreamConfiguration, SCStreamOutputType};
 
+    crate::AUDIO_STREAM_BUILDS.fetch_add(1, Ordering::Relaxed);
+    let mut filter = audio_filter(target_display_id).await?;
+
+    // An SCStream always captures video too. This stream only reads audio, so
+    // without a size and frame interval SCK captured the whole display at its
+    // refresh rate and dropped every frame ("stream output NOT found. Dropping
+    // frame", ~40 a second seen on a Mac mini): wasted WindowServer and GPU
+    // work for the whole session. A 2x2 picture once a second costs nothing.
+    let min_frame_interval = CMTime::new(1, 1);
     let config = SCStreamConfiguration::new()
         .with_captures_audio(true)
         .with_sample_rate(SCK_SAMPLE_RATE as i32)
-        .with_channel_count(CHANNELS as i32);
+        .with_channel_count(CHANNELS as i32)
+        .with_width(2)
+        .with_height(2)
+        .with_minimum_frame_interval(&min_frame_interval);
 
     // SCK only delivers 8/16/24/48 kHz. We capture at 48 and resample to the
     // advertised SAMPLE_RATE (44.1 kHz) so the client plays at its native rate
-    // without internal resampling. Chunk size matches a typical SCK audio
-    // buffer (~21 ms at 48 kHz) — input is buffered until we have a full
-    // chunk, then fed to the resampler.
-    const RESAMPLE_CHUNK: usize = 1024;
-    let mut resampler = rubato::FftFixedIn::<f32>::new(
-        SCK_SAMPLE_RATE as usize,
-        SAMPLE_RATE as usize,
-        RESAMPLE_CHUNK,
-        1,
-        CHANNELS as usize,
-    )
-    .map_err(|e| anyhow!("rubato resampler init: {e}"))?;
+    // without internal resampling. Input is buffered until we have a full
+    // chunk (`RESAMPLE_CHUNK`), then fed to the resampler.
+    let mut resampler = new_resampler()?;
     let mut input_buf: [Vec<f32>; 2] = [
         Vec::with_capacity(RESAMPLE_CHUNK * 2),
         Vec::with_capacity(RESAMPLE_CHUNK * 2),
@@ -473,8 +486,8 @@ async fn capture_loop(
     let mut suppressed_since: Option<std::time::Instant> = None;
 
     // SCK delivery-rate measurement. The vendor server's audio-lag model
-    // assumes one Wave = `WAVE_MS = 1024/48 = 21.33 ms` of real audio,
-    // which is only true if SCK actually delivers at 48 kHz. Some
+    // takes a PCM wave's play time from its byte length at 44.1 kHz, which
+    // matches real audio only if SCK actually delivers at 48 kHz. Some
     // configurations (system audio rate ≠ requested capture rate) cause
     // SCK to deliver samples at a different effective rate while still
     // *reporting* 48 kHz in the format description, which manifests as
@@ -495,6 +508,14 @@ async fn capture_loop(
     // roughly `--aac-bitrate` (~128). The clearest in-log proof `--enable-aac`
     // is doing what it claims.
     let mut bytes_emitted: u64 = 0;
+    // Resampled chunks not sent because they were digital silence (see
+    // `SilenceGate`), per rate-log window.
+    let mut silent_skipped: u64 = 0;
+    let mut silence_gate = SilenceGate::default();
+    // A stream that delivers only zeros while the Mac plays sound is stale
+    // (see `audio_stale`); kept across rebuilds so the backoff holds.
+    let mut stale = crate::audio_stale::StaleSilence::default();
+    let mut first_audible_logged = false;
 
     'reconnect: loop {
         if generation.load(Ordering::SeqCst) != my_gen {
@@ -505,13 +526,7 @@ async fn capture_loop(
         // (Re)build the audio SCStream. On a start_capture error, back off and
         // retry rather than ending the loop — a transient failure mid-session
         // must not silence the rest of the connection.
-        let started = match display_filter(target_display_id).await {
-            Ok(filter) => {
-                crate::sck_stream::SckStream::start(&filter, &config, 2, SCStreamOutputType::Audio)
-                    .map_err(|e| anyhow!("{e:?}"))
-            }
-            Err(e) => Err(e),
-        };
+        let started = SckStream::start(&filter, &config, 2, SCStreamOutputType::Audio);
         let stream = match started {
             Ok(stream) => stream,
             Err(e) => {
@@ -520,9 +535,13 @@ async fn capture_loop(
                 warn!(
                     attempt = consecutive_failures,
                     backoff_ms = backoff,
-                    "audio start_capture failed; retrying: {e:#}"
+                    "audio start_capture failed; retrying: {e:?}"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                // The filter may name a display that is gone.
+                if let Ok(f) = audio_filter(target_display_id).await {
+                    filter = f;
+                }
                 continue 'reconnect;
             }
         };
@@ -547,6 +566,24 @@ async fn capture_loop(
             // re-baselines the server-side wave timing — the same effect a
             // minimize→unminimize achieves. This is a deliberate resync, not a
             // failure, so reset the backoff and rebuild immediately.
+            // Started while the display setup re-moded or arranged the
+            // displays (crate::REBIND_AUDIO, set by capture.rs): a stream bound
+            // before that can go on delivering only zeros (live 2026-11-30),
+            // so bind again to the settled display.
+            if crate::REBIND_AUDIO.swap(false, Ordering::Relaxed) {
+                let _ = stream.stop_capture();
+                consecutive_failures = 0;
+                match audio_filter(target_display_id).await {
+                    Ok(f) => filter = f,
+                    Err(e) => warn!("audio: rebinding the content filter failed: {e:#}"),
+                }
+                crate::AUDIO_STREAM_BUILDS.fetch_add(1, Ordering::Relaxed);
+                info!(
+                    my_gen,
+                    "audio started during the display setup: rebinding it to the settled display"
+                );
+                continue 'reconnect;
+            }
             if crate::RESYNC_AUDIO.swap(false, Ordering::Relaxed) {
                 let _ = stream.stop_capture();
                 consecutive_failures = 0;
@@ -569,6 +606,9 @@ async fn capture_loop(
                     "audio SCK stream ended; restarting capture"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                if let Ok(f) = audio_filter(target_display_id).await {
+                    filter = f;
+                }
                 continue 'reconnect;
             };
             // Delivered a sample → the stream is healthy; reset the backoff.
@@ -607,6 +647,36 @@ async fn capture_loop(
             if in_left.is_empty() {
                 continue;
             }
+            let all_zero = in_left.iter().chain(in_right.iter()).all(|&s| s == 0.0);
+            if !all_zero && !first_audible_logged {
+                first_audible_logged = true;
+                info!(
+                    my_gen,
+                    after_ms = start_instant.elapsed().as_millis() as u64,
+                    stale_rebuilds = stale.rebuilds(),
+                    "audio: first audible samples from the capture stream"
+                );
+            }
+            if stale.observe(
+                std::time::Instant::now(),
+                all_zero,
+                crate::audio_stale::output_playing,
+            ) {
+                let _ = stream.stop_capture();
+                consecutive_failures = 0;
+                match audio_filter(target_display_id).await {
+                    Ok(f) => filter = f,
+                    Err(e) => warn!("audio: rebinding the content filter failed: {e:#}"),
+                }
+                crate::AUDIO_STREAM_BUILDS.fetch_add(1, Ordering::Relaxed);
+                warn!(
+                    my_gen,
+                    attempt = stale.rebuilds(),
+                    "audio capture delivered only silence while the Mac is playing sound; \
+                     rebinding the capture stream"
+                );
+                continue 'reconnect;
+            }
             input_buf[0].extend_from_slice(&in_left);
             input_buf[1].extend_from_slice(&in_right);
 
@@ -635,9 +705,9 @@ async fn capture_loop(
                 } else {
                     0.0
                 };
-                // Server's vendored audio-lag model assumes each wave is exactly
-                // 1024/48 = 21.33 ms. If avg_wave_samples / SAMPLE_RATE * 1000
-                // differs from that, the model drifts.
+                // One PCM wave is RESAMPLE_CHUNK/48 = 20 ms of real audio. If
+                // avg_wave_samples / SAMPLE_RATE * 1000 differs from that, SCK
+                // does not deliver at the rate it reports.
                 let avg_wave_ms = if waves_emitted > 0 {
                     avg_wave_samples / f64::from(SAMPLE_RATE) * 1000.0
                 } else {
@@ -654,14 +724,16 @@ async fn capture_loop(
                     avg_wave_samples,
                     avg_wave_ms,
                     wire_kbps,
+                    silent_skipped,
                     codec = if use_aac { "aac" } else { "pcm" },
-                    model_wave_ms = 1024.0 / 48.0,
+                    model_wave_ms = RESAMPLE_CHUNK as f64 / 48.0,
                     "audio capture rates"
                 );
                 samples_received = 0;
                 output_samples = 0;
                 waves_emitted = 0;
                 bytes_emitted = 0;
+                silent_skipped = 0;
                 last_rate_log = std::time::Instant::now();
             }
 
@@ -686,7 +758,7 @@ async fn capture_loop(
                 // steady-`true` for >= 1 s.
                 if mute_on_minimize {
                     if let Some(flag) = display_suppressed.as_ref() {
-                        if flag.load(Ordering::Relaxed) {
+                        if flag.load() {
                             let started =
                                 *suppressed_since.get_or_insert_with(std::time::Instant::now);
                             if started.elapsed() >= SUPPRESS_DEBOUNCE {
@@ -714,6 +786,29 @@ async fn capture_loop(
                 let pcm = planar_f32_to_interleaved_i16(&resampled);
                 if pcm.is_empty() {
                     continue;
+                }
+
+                // SCK delivers buffers even when nothing plays. Sending digital
+                // silence as PCM costs ~1.4 Mbps on an idle session, so skip
+                // it. The resampler
+                // still sees every input chunk, so the sound that follows has no
+                // seam; its timestamp is wall-clock time, and the client plays
+                // it as soon as it arrives (its queue ran empty in the gap).
+                // Ported from macrdp-v1 2e842a7, relicensed by the author.
+                // The first `SILENCE_TAIL_CHUNKS` silent chunks after a sound
+                // still go out (see there).
+                match silence_gate.decide(is_silent(&pcm)) {
+                    GateDecision::Send => {}
+                    GateDecision::Resume => debug!("audio: sound again, waves resumed"),
+                    GateDecision::Pause => {
+                        debug!("audio: digital silence, waves paused");
+                        silent_skipped += 1;
+                        continue;
+                    }
+                    GateDecision::Skip => {
+                        silent_skipped += 1;
+                        continue;
+                    }
                 }
 
                 // The wave(s) to ship for this resampled chunk. PCM emits exactly
@@ -744,14 +839,14 @@ async fn capture_loop(
 
                     // Lazy resolve both senders on first need. If set_sender /
                     // set_audio_sender haven't populated their Mutexes yet, retry
-                    // next iteration — at 48 kHz / 1024 samples this is ~21 ms
+                    // next iteration — at 48 kHz / 960 samples this is 20 ms
                     // later.
                     if audio_s.is_none() {
                         audio_s = audio_sender.lock().unwrap().clone();
                     }
                     if let Some(audio_ref) = audio_s.as_ref() {
                         // Bounded channel: send().await applies backpressure if
-                        // the dispatch_audio task is behind, but if we're at
+                        // the server's audio arm is behind, but if we're at
                         // capacity we'd rather drop this wave at the SCK level
                         // than block the capture loop (which would back up the
                         // SCK ring buffer and lose newer audio anyway). Use
@@ -759,7 +854,9 @@ async fn capture_loop(
                         match audio_ref.try_send((data, ts_ms, duration_ms)) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
-                                debug!("audio channel full; dropping wave (dispatch_audio behind)");
+                                debug!(
+                                    "audio channel full; dropping wave (server audio arm behind)"
+                                );
                             }
                             Err(mpsc::error::TrySendError::Closed(_)) => return Ok(()),
                         }
@@ -796,7 +893,7 @@ async fn capture_loop(
     _audio_sender: AudioSender,
     _generation: Arc<AtomicU64>,
     _my_gen: u64,
-    _display_suppressed: Option<Arc<AtomicBool>>,
+    _display_suppressed: Option<crate::capture::SuppressedFlag>,
     _mute_on_minimize: bool,
     _use_aac: bool,
     _aac_bitrate: u32,
@@ -881,6 +978,108 @@ fn planar_f32_to_interleaved_i16(planar: &[Vec<f32>]) -> Vec<u8> {
     out
 }
 
+/// Resampler input chunk in frames at 48 kHz: one SCK audio buffer (960
+/// frames, 20 ms). A chunk waits until its last frame has arrived, so a chunk
+/// larger than the SCK buffer holds part of a buffer back until the next one
+/// (it was 1024: up to one more 20 ms buffer).
+#[cfg(any(target_os = "macos", test))]
+const RESAMPLE_CHUNK: usize = 960;
+
+/// FFT sub-chunks per chunk. The FFT resampler delays its output by about half
+/// a sub-chunk: 1 sub-chunk of 1024 frames gave 514 output frames (11.7 ms);
+/// 3 sub-chunks of 320 give 147 (3.3 ms). Measured with rubato 0.16.2.
+#[cfg(any(target_os = "macos", test))]
+const RESAMPLE_SUB_CHUNKS: usize = 3;
+
+/// The 48 kHz -> 44.1 kHz resampler of the capture loop.
+#[cfg(any(target_os = "macos", test))]
+fn new_resampler() -> anyhow::Result<rubato::FftFixedIn<f32>> {
+    rubato::FftFixedIn::<f32>::new(
+        SCK_SAMPLE_RATE as usize,
+        SAMPLE_RATE as usize,
+        RESAMPLE_CHUNK,
+        RESAMPLE_SUB_CHUNKS,
+        CHANNELS as usize,
+    )
+    .map_err(|e| anyhow::anyhow!("rubato resampler init: {e}"))
+}
+
+/// Silent chunks (20 ms each: `RESAMPLE_CHUNK` frames in at 48 kHz) still sent
+/// after a sound ends, before the waves pause (180 ms; it was 8 chunks of
+/// 21.3 ms, ~171 ms, before the chunk became 960 frames). Without them the client's
+/// queue runs empty right after the last sound: FreeRDP 3.30 (ALSA) then cut
+/// the end of the sound at a non-zero sample, a click, in 6 of 20 tries (0 of
+/// 12 with 8 chunks; 2026-10-21, 3 s tone recorded at the client). Costs
+/// ~30 KB per sound end.
+#[cfg(any(target_os = "macos", test))]
+const SILENCE_TAIL_CHUNKS: u32 = 9;
+
+/// What `SilenceGate::decide` does with one resampled chunk.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateDecision {
+    /// Send it.
+    Send,
+    /// Send it: the first sound after a pause.
+    Resume,
+    /// Do not send it: the first chunk of a pause.
+    Pause,
+    /// Do not send it: the pause goes on.
+    Skip,
+}
+
+/// Decides which resampled chunks go to the client: digital silence is not
+/// sent, except the first `SILENCE_TAIL_CHUNKS` silent chunks after a sound.
+/// No tail at the stream start (the run starts as "long silent").
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+struct SilenceGate {
+    /// Silent chunks in a row.
+    run: u32,
+    /// The last chunk was not sent.
+    paused: bool,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl Default for SilenceGate {
+    fn default() -> Self {
+        Self {
+            run: SILENCE_TAIL_CHUNKS,
+            paused: false,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl SilenceGate {
+    fn decide(&mut self, silent: bool) -> GateDecision {
+        if !silent {
+            self.run = 0;
+            return if std::mem::replace(&mut self.paused, false) {
+                GateDecision::Resume
+            } else {
+                GateDecision::Send
+            };
+        }
+        self.run = self.run.saturating_add(1);
+        if self.run <= SILENCE_TAIL_CHUNKS {
+            return GateDecision::Send;
+        }
+        if std::mem::replace(&mut self.paused, true) {
+            GateDecision::Skip
+        } else {
+            GateDecision::Pause
+        }
+    }
+}
+
+/// True when every S16LE sample in the chunk is zero.
+/// Ported from macrdp-v1 2e842a7, relicensed by the author.
+#[cfg(any(target_os = "macos", test))]
+fn is_silent(wave_data: &[u8]) -> bool {
+    wave_data.iter().all(|&b| b == 0)
+}
+
 #[cfg(target_os = "macos")]
 fn float_to_i16(v: f32) -> i16 {
     let clamped = v.clamp(-1.0, 1.0);
@@ -889,7 +1088,78 @@ fn float_to_i16(v: f32) -> i16 {
 
 #[cfg(test)]
 mod tests {
+    use rubato::Resampler;
+
+    /// The resampler takes one SCK buffer per chunk and delays its output by
+    /// less than 4 ms (1024 frames and 1 sub-chunk: 11.7 ms).
+    #[test]
+    fn the_resampler_adds_little_delay() {
+        let r = new_resampler().unwrap();
+        assert_eq!(r.input_frames_next(), 960);
+        let delay_ms = r.output_delay() as f64 * 1000.0 / f64::from(SAMPLE_RATE);
+        assert!(delay_ms < 4.0, "{delay_ms} ms");
+    }
+
     use super::*;
+
+    #[test]
+    fn silent_chunk_detected() {
+        assert!(is_silent(&[0u8; 8]));
+        assert!(!is_silent(&[0, 0, 1, 0]));
+        // One non-zero sample at the very end.
+        let mut last = vec![0u8; 4096];
+        *last.last_mut().unwrap() = 0x80;
+        assert!(!is_silent(&last));
+        // +1 / -1 LSB (dither level) is sound, not silence.
+        assert!(!is_silent(&[1, 0, 0xFF, 0xFF]));
+    }
+
+    fn sends(d: GateDecision) -> bool {
+        matches!(d, GateDecision::Send | GateDecision::Resume)
+    }
+
+    /// Silence before any sound sends nothing (no tail at the stream start).
+    #[test]
+    fn silence_gate_sends_nothing_before_the_first_sound() {
+        let mut g = SilenceGate::default();
+        assert_eq!(g.decide(true), GateDecision::Pause);
+        for _ in 0..100 {
+            assert_eq!(g.decide(true), GateDecision::Skip);
+        }
+        assert_eq!(g.decide(false), GateDecision::Resume);
+    }
+
+    /// Sound, then silence: exactly `SILENCE_TAIL_CHUNKS` silent chunks go
+    /// out, then none, also after a long silence; sound again resumes.
+    #[test]
+    fn silence_gate_sends_the_tail_then_stops() {
+        let mut g = SilenceGate::default();
+        assert_eq!(g.decide(false), GateDecision::Send);
+        assert_eq!(g.decide(false), GateDecision::Send);
+        let tail: Vec<_> = (0..SILENCE_TAIL_CHUNKS).map(|_| g.decide(true)).collect();
+        assert_eq!(tail, vec![GateDecision::Send; SILENCE_TAIL_CHUNKS as usize]);
+        assert_eq!(g.decide(true), GateDecision::Pause);
+        let sent = (0..10_000).filter(|_| sends(g.decide(true))).count();
+        assert_eq!(sent, 0, "a long silence after the tail stays at zero");
+        assert_eq!(g.decide(false), GateDecision::Resume);
+        assert_eq!(g.decide(false), GateDecision::Send);
+    }
+
+    /// Sound during the tail starts a new full tail after it.
+    #[test]
+    fn silence_gate_sound_during_the_tail_resets_it() {
+        let mut g = SilenceGate::default();
+        assert_eq!(g.decide(false), GateDecision::Send);
+        for _ in 0..SILENCE_TAIL_CHUNKS - 1 {
+            assert_eq!(g.decide(true), GateDecision::Send);
+        }
+        assert_eq!(g.decide(false), GateDecision::Send, "no pause happened");
+        let sent = (0..SILENCE_TAIL_CHUNKS * 3)
+            .map(|_| g.decide(true))
+            .take_while(|d| sends(*d))
+            .count();
+        assert_eq!(sent, SILENCE_TAIL_CHUNKS as usize);
+    }
 
     #[test]
     fn server_formats_prefer_aac_ahead_of_pcm() {

@@ -1,15 +1,16 @@
-//! `SCStream` that reports when macOS stops it.
+//! The audio `SCStream`, reporting when macOS stops it (the video one is
+//! `capture.rs::DisplayStream`).
 //!
 //! The crate's `AsyncSCStream` registers no delegate, so a stream macOS ends
 //! mid-session (display unplugged, lid closed) just goes quiet: `next()` waits
-//! forever and the client is left with a frozen picture. Here `next()` returns
+//! forever and the client hears nothing more. Here `next()` returns
 //! `None` once the stream has stopped, so the caller can open a new one.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use screencapturekit::cm::CMSampleBuffer;
-use screencapturekit::error::{SCError, SCStreamErrorCode};
+use screencapturekit::error::SCError;
 use screencapturekit::prelude::{SCContentFilter, SCStreamConfiguration, SCStreamOutputType};
 use screencapturekit::stream::delegate_trait::ErrorHandler;
 use screencapturekit::stream::SCStream;
@@ -18,7 +19,6 @@ use tokio::sync::Notify;
 struct State<T> {
     items: VecDeque<T>,
     stopped: bool,
-    stopped_by_user: bool,
 }
 
 /// Bounded single-consumer queue that drops the oldest item when full.
@@ -34,7 +34,6 @@ impl<T> Queue<T> {
             state: Mutex::new(State {
                 items: VecDeque::with_capacity(capacity),
                 stopped: false,
-                stopped_by_user: false,
             }),
             capacity,
             ready: Notify::new(),
@@ -55,11 +54,8 @@ impl<T> Queue<T> {
         self.ready.notify_one();
     }
 
-    fn stop(&self, by_user: bool) {
-        let mut state = self.lock();
-        state.stopped = true;
-        state.stopped_by_user = by_user;
-        drop(state);
+    fn stop(&self) {
+        self.lock().stopped = true;
         self.ready.notify_one();
     }
 
@@ -98,14 +94,7 @@ impl SckStream {
             config,
             ErrorHandler::new(move |error: SCError| {
                 tracing::warn!(?output, %error, "macOS stopped the capture stream");
-                let by_user = matches!(
-                    error,
-                    SCError::SCStreamError {
-                        code: SCStreamErrorCode::UserStopped,
-                        ..
-                    }
-                );
-                on_stop.stop(by_user);
+                on_stop.stop();
             }),
         );
         let on_sample = Arc::clone(&queue);
@@ -120,11 +109,6 @@ impl SckStream {
     /// The next sample, or `None` once macOS has stopped the stream.
     pub async fn next(&self) -> Option<CMSampleBuffer> {
         self.queue.next().await
-    }
-
-    /// Whether the person at the Mac ended the capture from the system UI.
-    pub fn stopped_by_user(&self) -> bool {
-        self.queue.lock().stopped_by_user
     }
 
     pub fn stop_capture(&self) -> Result<(), SCError> {
@@ -143,7 +127,7 @@ mod tests {
         for i in 1..=3 {
             queue.push(i);
         }
-        queue.stop(false);
+        queue.stop();
         assert_eq!(queue.next().await, Some(2));
         assert_eq!(queue.next().await, Some(3));
         assert_eq!(queue.next().await, None);
@@ -157,9 +141,8 @@ mod tests {
             async move { queue.next().await }
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
-        queue.stop(true);
+        queue.stop();
         let got = tokio::time::timeout(Duration::from_secs(1), reader).await;
         assert_eq!(got.expect("reader was never woken").unwrap(), None);
-        assert!(queue.lock().stopped_by_user);
     }
 }

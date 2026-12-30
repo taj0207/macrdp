@@ -5,8 +5,8 @@ import (
 	"net/netip"
 )
 
-// PROXY protocol v2, the subset macrdp's --trust-proxy-header accepts
-// (vendor/ironrdp-server/src/proxy_header.rs): PROXY command, TCP over IPv4/IPv6,
+// PROXY protocol v2, the subset macrdp's --relay-socket accepts
+// (src/proxy_v2.rs): PROXY command, TCP over IPv4/IPv6,
 // plus one custom TLV carrying the link RTT.
 var proxyV2Signature = [12]byte{'\r', '\n', '\r', '\n', 0, '\r', '\n', 'Q', 'U', 'I', 'T', '\n'}
 

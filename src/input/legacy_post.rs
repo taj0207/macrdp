@@ -50,7 +50,8 @@ extern "C" {
     // Deprecated since 10.6 but still exported. If Apple removes them the
     // binary fails to load, which only the login-window build would notice;
     // the fallback is the authorization-plugin login (spikes/loginwindow-autologin).
-    fn CGPostMouseEvent(pos: CGPoint, update_cursor: u32, button_count: u32, left: u32, ...) -> i32;
+    fn CGPostMouseEvent(pos: CGPoint, update_cursor: u32, button_count: u32, left: u32, ...)
+        -> i32;
     fn CGPostKeyboardEvent(ch: u16, keycode: u16, down: u32) -> i32;
     fn CGPostScrollWheelEvent(wheel_count: u32, wheel1: i32, ...) -> i32;
     fn CGEventKeyboardGetUnicodeString(
@@ -72,7 +73,12 @@ struct State {
     held_mods: u128,
 }
 
-static STATE: Mutex<State> = Mutex::new(State { left: false, right: false, middle: false, held_mods: 0 });
+static STATE: Mutex<State> = Mutex::new(State {
+    left: false,
+    right: false,
+    middle: false,
+    held_mods: 0,
+});
 
 pub fn post(ev: &CGEvent) {
     if !LEGACY.load(Ordering::Relaxed) {
@@ -86,13 +92,17 @@ pub fn post(ev: &CGEvent) {
             let vk = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
             let mut ch = [0u16; 4];
             let mut n = 0usize;
-            unsafe { CGEventKeyboardGetUnicodeString(ev.as_ptr(), ch.len(), &mut n, ch.as_mut_ptr()) };
+            unsafe {
+                CGEventKeyboardGetUnicodeString(ev.as_ptr(), ch.len(), &mut n, ch.as_mut_ptr())
+            };
             let down = matches!(ty, CGEventType::KeyDown);
             unsafe { CGPostKeyboardEvent(if n > 0 { ch[0] } else { 0 }, vk, u32::from(down)) };
         }
         CGEventType::FlagsChanged => {
             let vk = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
-            let Some(down) = modifier_down(vk, ev.get_flags()) else { return };
+            let Some(down) = modifier_down(vk, ev.get_flags()) else {
+                return;
+            };
             let bit = 1u128 << (vk & 127);
             if (st.held_mods & bit != 0) == down {
                 return;
@@ -121,7 +131,14 @@ pub fn post(ev: &CGEvent) {
             }
             let p = ev.location();
             unsafe {
-                CGPostMouseEvent(p, 1, 3, u32::from(st.left), u32::from(st.right), u32::from(st.middle))
+                CGPostMouseEvent(
+                    p,
+                    1,
+                    3,
+                    u32::from(st.left),
+                    u32::from(st.right),
+                    u32::from(st.middle),
+                )
             };
         }
     }
@@ -129,10 +146,14 @@ pub fn post(ev: &CGEvent) {
 
 /// Post typed text that `ev` carries only as a Unicode string on keycode 0 (phone
 /// keyboards, translated layouts). `CGPostKeyboardEvent` goes by keycode, so
-/// there each character is typed as the real key that produces it.
-pub fn post_text(ev: &CGEvent, utf16: &[u16]) {
+/// there each character is typed as the real key that produces it, press and
+/// release together, on the `down` event.
+pub fn post_text(ev: &CGEvent, utf16: &[u16], down: bool) {
     if !LEGACY.load(Ordering::Relaxed) {
         ev.post(CGEventTapLocation::HID);
+        return;
+    }
+    if !down {
         return;
     }
     let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -161,8 +182,9 @@ pub fn submit_password(password: &str) -> bool {
     const A: u16 = 0x00;
     const DELETE: u16 = 0x33;
     const RETURN: u16 = 0x24;
-    let strokes: Option<Vec<_>> =
-        KEYS.get().and_then(|k| password.chars().map(|c| text_strokes(k, c, 0)).collect());
+    let strokes: Option<Vec<_>> = KEYS
+        .get()
+        .and_then(|k| password.chars().map(|c| text_strokes(k, c, 0)).collect());
     let Some(strokes) = strokes else {
         warn!("a password character has no key on the login window's layout; not typing it");
         return false;
@@ -191,7 +213,10 @@ fn text_strokes(keys: &KeyMap, c: char, held: u128) -> Option<Vec<(u16, u16, boo
     let &(vk, shift, option) = keys.get(&c)?;
     let mut flips = Vec::new();
     for (want, left, right) in [(shift, 0x38u16, 0x3Cu16), (option, 0x3A, 0x3D)] {
-        let held: Vec<u16> = [left, right].into_iter().filter(|m| held & (1 << m) != 0).collect();
+        let held: Vec<u16> = [left, right]
+            .into_iter()
+            .filter(|m| held & (1 << m) != 0)
+            .collect();
         if want && held.is_empty() {
             flips.push((left, true));
         } else if !want {
@@ -201,7 +226,12 @@ fn text_strokes(keys: &KeyMap, c: char, held: u128) -> Option<Vec<(u16, u16, boo
     let ch = c as u32 as u16; // every char in the map comes from one UTF-16 unit
     let before = flips.iter().map(|&(m, down)| (0, m, down));
     let after = flips.iter().rev().map(|&(m, down)| (0, m, !down));
-    Some(before.chain([(ch, vk, true), (ch, vk, false)]).chain(after).collect())
+    Some(
+        before
+            .chain([(ch, vk, true), (ch, vk, false)])
+            .chain(after)
+            .collect(),
+    )
 }
 
 /// Whether a FlagsChanged for modifier keycode `vk` carrying `flags` is a press.
@@ -251,7 +281,12 @@ mod tests {
         // Held Shift is lifted for an unshifted character, then restored.
         assert_eq!(
             text_strokes(&keys, 'b', 1 << shift).unwrap(),
-            [(0, shift, false), (ch('b'), b, true), (ch('b'), b, false), (0, shift, true)]
+            [
+                (0, shift, false),
+                (ch('b'), b, true),
+                (ch('b'), b, false),
+                (0, shift, true)
+            ]
         );
         assert_eq!(text_strokes(&keys, '好', 0), None);
     }

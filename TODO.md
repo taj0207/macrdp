@@ -9,95 +9,257 @@ then delete; promote a parked item to *In flight* when work actually starts.
 
 - [ ] **Login window: confirm automatic login on a real logout** (`6147ee8`, installed 2026-12-29). Only tested by typing into
   a password field in a user session; the first version hung there. Log: `/Library/Logs/macrdp-loginwindow/`.
-- [ ] **Open PRs from @antonmos — review state (as of 2026-09-17).**
-  - **Vendored divergence numbering (revised 2026-09-17):** #182 is held for the pin bump and will never
-    land its divergence, so only two claimants remain: **#183 keeps (24)** and the **mic divergence takes
-    (25)**. If that changes, take the next free number on `main` at merge time.
-  - **#183** `fix(input): held modifiers on mouse events + Ctrl+click→Cmd+click` — round 3 (`01e86a8`,
-    verified against head `334cc3c75`, CI green) addressed all three follow-ups: the reset is now raised
-    once per SERVED connection via a new vendored handle (**divergence (24)**,
-    `RdpServer::set_input_reset_handle`, raised at the top of `run_connection`/`serve_negotiated`, not
-    `on_accept`); the latch and `remapped_keys` clear unconditionally on reconnect; held buttons are
-    released on reconnect, and the idle gap clears modifiers only. Remaining asks: (1) the synthetic
-    button-up is posted at the **pre-disconnect** cursor position on the new connection's first input
-    (a keystroke counts), so an interrupted Finder drag completes as a drop there — possibly into a folder
-    or onto the Trash. His reason for posting it is sound (otherwise macOS stays mid-drag and the next click
-    sends a second press with no release) — document the trade-off and live-test a real file drag;
-    (2) `01e86a8` adds no tests for the connection-edge path (suite still 208).
-  - **#182** `fix(ironrdp-server): bound accept_finalize` — mechanism sound (the bound is on the inner
-    call; verified). Asked (https://github.com/clintcan/macrdp/pull/182#issuecomment-5646629705) for a
-    **per-step (no-progress) deadline** instead of a 30 s total budget — cheap, since
-    `ironrdp_async::single_sequence_step` and `Acceptor::get_result` are already public — with a
-    ship-now fallback (raise the default + `MACRDP_FINALIZE_TIMEOUT_SECS`).
-    **DISPOSITION 2026-09-17 — HOLD for the pin bump; don't reshape it, don't land the vendored form**
-    (https://github.com/clintcan/macrdp/pull/182#issuecomment-5722493925). The identical 30 s bound is
-    already upstream in **Devolutions/IronRDP#1890** (merged 2026-09-04, by @antonmos, same const, same
-    inner `accept_finalize` call), so the bump HARVESTS it and the divergence never has to exist. Exposure
-    until then is mild: macrdp preempts unconditionally and eviction isn't gated on the incumbent having
-    activated, so a finalize-wedged client is displaced by the next authenticated connection — a parked
-    slot, not a lockout. His log data also settled the "is 30 s too tight?" worry (the 12.55 s-CredSSP
-    cellular link's finalize was 0.53 s; finalize doesn't inherit CredSSP's round-trip cost). **Left OPEN
-    on purpose** — the PR holds the regression test and the wedge diagnosis, and doubles as the bump
-    reminder. **At the bump:** confirm upstream's bound arrives via the pin, and pick his
-    `a_client_that_wedges_during_finalize_is_dropped` test back up.
-  - **#184** (Ctrl+, → Cmd+,) is **stacked on #183** — it contains #183's commits plus its own `2f61a34`.
-    Review after #183 merges. **#181** (`--lock-on-disconnect` + auto-unlock) — reviewed
-    2026-09-23; the `--shield-primary` lid-closed fix split out to its own PR (#187). Two
-    blocking asks addressed: the shared per-lock submission budget now caps actual Return
-    presses (not calls to `attempt_auto_unlock`) at 2, and `--auto-unlock` is now an opt-in
-    flag (was always-on with an env-only escape hatch). Non-blocking follow-ups also taken:
-    a Caps Lock guard (skips rather than guesses), a startup warning when
-    `sysadminctl -screenLock status` isn't Immediately, EXPERIMENTAL markers in the docs, and
-    a rebase onto v0.9.7.
-  - Related: issue **#186** — `run_connection`'s `accept_begin`/TLS/CredSSP are unbounded pre-auth
-    awaits, the serving-path half that #182 doesn't cover.
+- [ ] **Signing moved to the new Developer ID certificate (2026-12-11); renew it before 2028-01-09.**
+  The new certificate (G2 intermediate, SHA-1 `DBB38262…C795`) is the only Developer ID identity on
+  the signing Mac now; the old one (expiring 2027-02-01) was removed from the Keychain, not revoked,
+  so everything already shipped stays valid. The three provisioning profiles were regenerated for it
+  (local copies `macrdpprov3`, `macrdpprovcontroller2`, `macrdpprovcameracontroller2`; use these for the
+  `-usb` DMG), and a full signed build with them was checked (the USB-entitled server and the
+  controller launch). Notarized releases with it: v0.19.4, v0.19.5 and v0.19.6. The new certificate
+  lasts 13 months, not 5 years: renew in December 2027, and regenerate the profiles again then.
+- [ ] **1.0** (`docs/production-readiness-roadmap.md`, "Road to 1.0"). The gates: (1) a couple of
+  weeks of only patch releases in real use: v0.19.0 shipped 2026-12-16, patches through v0.19.6
+  (2026-12-27); (2) the compatibility promise, drafted in `docs/compatibility.md`, and its code
+  prerequisites: done (unknown-key warnings and the deprecation mechanism, #410/#412); (3) a copy on
+  the client no longer aborts a file paste in progress: done (#422), live-verified 2026-12-20. The
+  three security advisories were published 2026-12-22; their CVE numbers are still pending (requested;
+  if none by early January, ask MITRE and give the GHSA as the existing advisory).
+  **Plan agreed 2026-12-27.** Merged for 1.0 after v0.19.6, each live-verified on the mini: #433
+  (mouse deltas: the Cmd+Shift+5 selection resizes), #413 (a dead connection dropped after about
+  10 s) and #440 (that default only with lock-on-disconnect: in shield mode without a lock, a 30 s
+  outage otherwise showed the unlocked desktop for 30 s). Features are frozen until 1.0: #379, #435,
+  #409, #415, #425 and wakewon's others go to 1.0.x or 1.1. Left: #439 (CI), a 1.0.0 release
+  candidate on the mini for a 48 h soak, the review of `compatibility.md`'s lists against the code
+  (`macrdp --help`, `config.env.example`, the audit and stats fields), and the README ("v0") and
+  roadmap refresh. Then tag 1.0.0 from the soaked code, changing only the version and docs.
+- [ ] **The 2026-12-16 mini freeze: follow-up.** Root cause likely, not proven: the server runs on the
+  main thread and a synchronous call there never returned (WindowServer logged `universalaccessd`
+  failing its pings from the session's connect; on the mini it fails them all day, with or without a
+  session, so it is a background factor). #401 (released in v0.19.1; 10+ h on the mini with no false
+  restart) turns a repeat into a restart plus
+  `~/Library/Logs/macrdp-stall-<time>.txt`. When one appears, read the main thread's stack and move
+  that call off the server thread (Cmd+` and Cmd+Space moved to their own thread on 2026-12-18;
+  still on it: the Ctrl→Cmd front-app check, the switcher's front-app lookup and first-press process
+  scan). Not caught by #401: a server future
+  waiting forever on an `await`.
+- [ ] **Upstream IronRDP to pick up at the next pin bump** (reviewed 2026-12-18; most by Marc-André Moreau
+  of Devolutions). None retires one of our divergences.
+  - #2840 (open): `DisplayContext::max_pointer_size`. At our pin a pointer above the client's limit
+    (32, or 96) is dropped silently unless the client negotiated 384×384 (known-quirks, oversized
+    cursor note); clamp `cursor/mod.rs::clamp_pointer_size` to it. Before then, worth logging each
+    client's large-pointer flags at connect to see which clients are affected.
+  - #2839 (open): Windows App on Windows over RemoteFX (bitmap path) disconnected on the second frame
+    when offered both RemoteFX flavours; we advertise both. A free fix, nothing to change here.
+  - #2695 (merged): `DisplayUpdate::GraphicsResize`, a live resize without a full reactivation (try
+    for live resize on the headless paths after mstsc and multi-monitor tests); a reactivation no
+    longer calls `request_initial_size`, so `suppress_next_adopt` and `AdoptResetHook` become dead
+    code. `DisplayUpdate::Resize` still reactivates, so blank recovery's bare reactivation is
+    unaffected.
+  - #2845 (open): `ironrdp-keyboard-layout`, Windows layouts emulated from scancodes. Could replace
+    most of `keyboard_layout.rs` for Windows clients (keep the Mac-client exception and auto-unlock's
+    `reverse_map`); check the tables' licensing first.
+  - Breaking: #2730 adds EGFX `CapabilitySet::V12_1`/`V12_2` (not non-exhaustive), so
+    `h264.rs::caps_indicate_avc`'s exhaustive match needs arms (false). Rebase friction in the
+    acceptor from #2699 (sspi 0.24) and #2716 (time zone) where divergences (7)/(8) live, and in dvc
+    `server.rs` from #2642. Others' breaking server PRs to check: #2737, #2656, #2632/#2654/#2682,
+    #2379, #2724 (extended monitor data, divergence 36).
+  - Free fixes: #2642 (data before a DVC's Create Response no longer ends the session), #2643, #2621.
+- [ ] **Pin bump to fork `ea42b9bd4`** (fork PR #13 merged 2026-12-13, divergence 35: the connect-time
+  auto-detect phase becomes opt-in, the bandwidth figure comes from the session's large writes, and
+  the first result goes out without waiting for a tick; first picture ~1.8 s sooner on a slow link).
+  The macrdp side: `conn_test::network_autodetect_reports_the_connect_time_bandwidth` expects the
+  burst (opt in there or rewrite it); keep the phase off in `main.rs`; reword the burst in the
+  controller caption ("a short burst at login"), `docs/cli.md` and divergence (35) in
+  `docs/ironrdp-divergences.md`; a Windows 11 mstsc or Windows App check. rophy may send it.
+- [ ] **#374, camera half:** list "macrdp Camera" only during a session (the mic half is #380). macrdp
+  would signal the camera extension at connect and disconnect, and the extension adds or removes its
+  device. Needs a reboot per test (a changed extension loads only after a restart).
+- [ ] **Outside PRs waiting on their authors.** wakewon: #378 (per-connection virtual displays),
+  #379 (RemoteFX Progressive, on hold), #391.
+- [ ] **Publish the two security advisories once their CVE IDs arrive** (requested for both; fixed in
+  v0.16.0).
+- [ ] **Mini housekeeping.** Server and controller are on v0.19.1 (since 2026-12-17; v0.19.0 backups
+  `~/macrdp-0.19.0-app-bak` and `~/macrdp-0.19.0-controller-bak`). The older app backups in `~`
+  (`macrdp-*-bak`, from v0.11.2 on) can go. Check that its "macrdp Microphone" driver is current (the
+  session-only option, #380, needs the new one; updating it asks for an admin password).
+  (`RUST_LOG` is back to info since 2026-12-11.)
+- [ ] **Video stays blocky after a burst of congestion** (known issue in the v0.16/v0.17 notes): the
+  adaptive bitrate can stay low for a while afterwards. Investigate from the mini's logs like the audio
+  bug; on an all-wired setup a fixed bitrate avoids it. A live resize now restarts the controller at
+  the configured bitrate (#411). That did not stop mstsc's protocol errors when its window moves
+  between monitors: the low bitrate was a symptom (known-quirks, the 0xd06 note).
+- [ ] **mstsc 0xd06 after moving between monitors: confirm the ClearCodec sequence fix.** The
+  refinement restarted its sequence number at 0 on every ResetGraphics (each live resize), against
+  MS-RDPEGFX 2.2.4.1 (known-quirks, the 0xd06 note). The fix runs on the mini since 2026-12-19
+  10:46 UTC with lossless text back on (the `LOSSLESS_TEXT=0` test is over; config backup
+  `config.env.before-pr419`): 13 resizes clean so far. Keep using it for a few days; a
+  `GfxEventDecodingW2S1PduFailed` in Event Viewer or a 0xd06 drop ~40 s after a move would mean
+  it isn't the whole story. For certainty, debug logging for the refinement shows each frame sent
+  after a resize. The controller has a switch for it now (Settings › Media › Sharp text).
+- [ ] **A library target (`src/lib.rs`) so other programs can embed macrdp** (capture, encoding,
+  input, the auth guard), with the binary as one user of it. Not started.
+- [ ] **IronRDP:** #2663 (the RDPEUDP final ACK) awaits review. Upstream candidate: the public
+  `TcpConnectionSource` + `IncomingConnection::map_stream` from fork commit 19770200 (added for
+  `--relay-socket`; would retire part of divergence 15).
+- [ ] **CI flake:** `conn_test::a_bare_connect_does_not_replace_the_live_h264_context` ("Connection
+  reset by peer", seen once on macOS CI): fix the port-probe race.
 
-- [x] **SIEM/SOC audit forwarding — Tier 0 (structured JSON audit stream) — SHIPPED (v0.8.33);
-  `event="auth"` (div18) + `event="fingerprint"` which-client (PR #163, 2026-07-18, merged, awaits
-  next release) added since.** macrdp's `macrdp::audit`
-  events (connection accept/reject/disconnect, source IP+port, reason, outcome) are
-  additionally written as **one JSON object per line** to a dedicated self-rotating file
-  (`--audit-file` / `AUDIT_FILE` / `MACRDP_AUDIT_JSON=1`) for a log collector (Vector /
-  Fluent Bit / rsyslog / Splunk UF) to tail → SIEM. macrdp deliberately does **not** speak
-  network syslog (the collector owns TLS/buffering; macOS has no `syslogd` — unified logging
-  replaced it). **Opt-in, default OFF, byte-identical when off.** Two tracing layers: the
-  audit JSON layer's `Targets` filter is **RUST_LOG-independent** (a quiet operational filter
-  can't suppress security events); main layer keeps `EnvFilter`. Schema v1 (`AUDIT_SCHEMA_VERSION`
-  const, versioned contract; (src_ip,src_port) correlation, conn_id deferred additive). 170
-  tests pass incl. a new RUST_LOG-independence test; clippy/fmt clean; **end-to-end `nc` smoke
-  produced a correlated accept+disconnect JSON pair.** Files: Cargo.toml (json feat),
-  src/{logging,auth_guard,main}.rs, packaging/config.env.example, docs/{cli,configuration}.md,
-  NEW docs/siem-forwarding.md (schema + collector configs). Tiers 1 (collector configs) shipped
-  as docs; **Tier 2 (native RFC5424/CEF-over-TLS emitter) deferred** — only if a deployment
-  can't run a collector. Follow-on (additive, no schema bump): promote cert-expiry /
-  health-bounce / active-redirection-features / session-start onto `macrdp::audit`. Plan:
-  `~/.claude/plans/tier0-siem-audit-json.md`; [[project_siem_audit_json_tier0]].
+- [ ] **LaunchAgent ProcessType: #331 and #335 merged** (Start/Restart reload an agent still loaded
+  as a daemon). The mini runs main + #335 since 2026-11-30 (v0.12.0-32-gc575c0d; the controller
+  upgraded its plist itself; rollback `~/macrdp-0.12.0-apps-bak`).
 
-- [ ] **Tier 2.4 — multi-day soak (foundation core PASSED 31 h 2026-07-03; full 48–72 h on
-  v0.8.24 still needed).** The last leg of the production-readiness trio (TLS ✓ #104, auth ✓
-  #105). Tooling: `scripts/soak-monitor.sh monitor` samples a resource CSV; `… analyze`
-  summarizes. **2026-07-01 run (31 h / 1861 samples, pre-v0.8.22 / pre-ARC build; data recovered
-  on a clean re-copy after a first transfer zero-filled):** CLEAN — **no memory leak** (RSS
-  bounded 18–88 MB, tracks activity, ended lower than start), no fd/thread/SCStream/NFS/log
-  growth, **single process throughout**, **0 panics** (the 55 `Connection error`s are normal
-  per-connection client-drop/probe signatures). **v0.8.21 auth-guard fix FIELD-VALIDATED:** the
-  17 lockouts of a legit LAN client (escalating to ~239 s) are all **pre-fix** (06-30 + 07-01
-  02:xx, before the 18:39 build swap — the false-lockout that *surfaced* v0.8.21, and the "took
-  a few tries while I was out" incident); the **post-fix soak window had ZERO lockouts** + 14
-  balanced accept/disconnect pairs. **Still open because:** (a) 31 h < the 48–72 h target; (b)
-  predates v0.8.22 → **blank-recovery detector** (per-QoE-callback, can drop the connection) +
-  **ARC cookie** not exercised (and now also the **v0.8.23 health-check watchdog**). **Next
-  action:** 48–72 h re-soak on a **build from main ≥ d8ecec9** (v0.8.25 + the post-tag #136/#137/#138 link-aware + tunnel-death hardening; running on a separate Mac since 2026-07-06), biased toward reconnect
-  cycles. Logging fixes for that run **DONE 2026-07-03 (#124):** the soak logger now `sync`s
-  after every CSV append (can't zero-fill on transfer), and the `multitransport`/`audio_dvc`
-  "GREEN" status lines are demoted WARN→DEBUG. See `docs/production-readiness-roadmap.md` Tier 2.4.
+- [ ] **Fast connect: #337 + follow-ups #338 merged 2026-11-30.** Mini, first connects: EGFX ready 7.0 ->
+  1.2-1.6 s, first picture 7.5 -> ~5 s. Live-testing found three follow-ups, all in #338: the start-up
+  backoff (fast link + Unknown trend = Flat below the 400 ms ceiling), surfaces recreated after a mid-session
+  EGFX re-advertise (mstsc re-advertised 55 ms after a soft-sync: black desktop; **not yet seen live
+  since the fix**), audio rebound when it started during the display setup (no sound all session; the
+  rebind fired on both test connects). #339: the controller keeps the plist's EnvironmentVariables.
+  The mini runs main (v0.12.0-44-gb48a642 + a Linux-only build attribute). Next targets: the re-size
+  (~2 s), the arrangement (~1 s), ScreenCaptureKit's first sample after the re-size (1.4-2.9 s).
+
+- [ ] **Two-monitor squeeze = mstsc Smart sizing (2026-11-30, reproduced with trace logging).** The
+  user turned Smart sizing off; if a two-monitor connect still comes up squeezed, it's something else
+  (see the known-quirks note). Documented in the manual's Common setups and Troubleshooting.
+
+- [ ] **Blank modes (#323, #328 merged): try a `--shield-primary` session** — a right-side Dock appears
+  at the remote screen's right edge, all four hot corners work, and both stay so after the client
+  resizes the window. Unverified: an auto-hidden menu bar.
+
+- [ ] **Check v0.12.0's new settings live on the mini.** Released 2026-11-27 after a clean 54 h soak
+  of v0.11.2; the mini runs it (`VD_HIDPI=auto`, `MAIN_DISPLAY_WHILE_CONNECTED=1`, `RUST_LOG=info`;
+  rollback: `~/macrdp-0.11.2-apps-bak`, `~/com.clintcan.macrdp.plist.pre-v0.12.0.bak`,
+  `~/config.env.pre-v0.12.0.bak`). Checked 2026-11-27: Windows App for macOS over ZeroTier (one
+  monitor, 1x, H.264 V10.7) — the virtual display is main (Dock seen remotely) and HiDPI (3024x1898,
+  looks like 1512x949). Also at 2x (Windows App "Optimize for Retina" on, same link): re-mode to
+  3024x1898 ui_scale=2, H.264 at 3024x1898, ~3 s from login to picture; "acceptable", video sometimes
+  choppy while the adaptive bitrate adjusts (176 ms, 1 Mbit/s seed, 3 Mbit/s ceiling; TCP back-pressure
+  logged). Still to check: two monitors, 2x on the LAN, mstsc with the UDP audio flow on the LAN,
+  takeovers. Its camera extension is
+  still the identical 0.11.1 build (no code change since July), left in place.
+
+- [ ] **Watch: mstsc loses sound after a long idle with the client PC's screen asleep (2026-11-26).**
+  Seen once on the mini (v0.11.2 soak build, audio over the lossy UDP tunnel, session up ~2 h): sound
+  gone on playing YouTube again; video fine; came back later on its own. Not the screen-sleep mute (that
+  flag pauses video and audio together). Either the lossy UDP tunnel died during the idle (audio sent
+  into it, unheard) or the PC's audio engine stayed asleep. Nothing at info level tells them apart.
+  Next time: keep playing, check the mini's UDP send/ack traffic live, then try Ctrl+Alt+Shift+R (sound
+  back = server side). After the soak: an info line every few minutes with audio sent per path and the
+  UDP tunnel's last client ack.
+
+- [ ] **Slow first connect after a restart: remaining part (2026-11-25).** #303 fixed the re-mode
+  (last-session-size) and the blank-detector misfire. Still open: (3) below.
+  Auth to first frame 15.8 s on the first connect after a macrdp restart, 0.4-0.7 s on the next two.
+  The first needs the virtual display re-moded from `VD_WIDTH`x`VD_HEIGHT` (1920x1080) to the
+  client's size; then ScreenCaptureKit took 5.4 s to start the capture and 4.4 s more for its first
+  frame, and the blank detector misfired (its clocks start at EGFX ready, the first frame came 6 s
+  later) and added a reactivation. The capture start also blocks the server's event loop ("PDU
+  dispatch stalled" up to 1.7 s). Fixes, after the v0.11.2 soak: (1) create the display at the last
+  served size, saved across restarts; (2) start the blank detector's clocks at the first frame sent;
+  (3) start the capture off the event loop, and find why SCK is slow after a re-mode (the same
+  slowness as the multi-monitor in-place re-layout's "opening the captures").
+
+- [ ] **Open PRs and issues — review state (as of 2026-11-25; no open PRs).** Labels track it: `waiting on author` = the
+  contributor owes a change; everything else is ours. v0.10.10 released 2026-11-24 (#274 #276–#291 merged
+  11-21→24; #275 closed).
+  - **Issues:** #237 ("can't connect unless already logged in") is answered and covered in the README; left
+    open as an enhancement. #244 (universal binary and Intel support) needs a
+    decision on whether to build for Intel.
+  - **zhangyxXyz/macrdp** (Seiun Zhang's fork): worth inviting PRs for screenshots as images, clipboard
+    I/O off the connection loop, `mkdtemp` staging, capture-stop recovery, `SACLockScreenImmediate` for
+    `--lock-on-disconnect`, and an opt-in File Provider paste. Not its power-default flip (`caffeinate
+    -ims`) or per-session virtual display without live evidence.
+  - **Upstream IronRDP (2026-12-03):** open issues #2489 (ours: server-side connect-time auto-detect,
+    divergence (35)) and #2514 (ours: cliprdr's `initiate_file_copy` length check and silent renumbering),
+    no maintainer replies yet. Retired at the fc998f1c fork rebase (#350): #2465 (30), #2535 (37),
+    #2577 (18), #2590 (14), #2604 (20 + acceptor 4), #2606 (acceptor 5). #2477 (zrip for QOIZ) merged
+    2026-11-30. Next upstream candidate: a public TCP connection source with an RTT hook (retires (15)).
+  - **Cursor:** honour macOS's hidden flag without hiding the pointer while typing (Firefox's full-screen
+    video; see known-quirks and the saved patch).
+
+- [ ] **Watch: connect-time A/V desync (picture behind sound until a minimize/restore).** Correlates with
+  video on TCP. Not reproduced on v0.10.5 (queue 2–60 ms in two sessions); the mini logs
+  `macrdp::h264=debug` so the next real occurrence shows whether a 1–2 s video backlog came with it.
+  **2026-11-22:** seen on Windows App on Windows (TCP only), on both v0.10.9 and #276's build: a small
+  offset at connect, which the user judged to be audio late rather than video. The A/V resync hotkey fixed it
+  every time and reported 0 unacked frames each time, so there was no video backlog on the server side. Not a
+  regression; next step is the audio side (client playback buffer start, or the first waves' timing).
+
+- [ ] **Watch: network auto-detect and A/V drift.** In one LAN session with auto-detect on (2026-11-24,
+  v0.10.10), the picture fell steadily behind the sound on both mstsc and Windows App within about 20 s. A
+  repeat on the same build, with the mini's disk and CPU logged (idle), showed no drift, and nor did a build
+  without IronRDP's in-session bandwidth measurement, so the cause is unknown; that first session's video also
+  queued up to 364 ms on TCP. Auto-detect is on by default from the next release; the mini runs it. If the
+  drift recurs, A/B with `NETWORK_AUTODETECT=0`, and suspect the in-session measurement, which on this base
+  brackets single EGFX writes (upstream #2021).
+
+- [ ] **CI waits on macOS runners.** GitHub's macOS runner shortage cancelled or queued jobs for hours
+  around the v0.10.10 release. Options: merge the macOS "audit log" job into the macOS test job (one macOS
+  runner per run instead of two), skip CI for docs-only changes, and build the release archives locally
+  as the notarized DMG already is (then `release.yml` would no longer need a macOS runner). Keep PR CI on
+  GitHub: it checks contributors' code, and a self-hosted runner is unsafe for a public repo's fork PRs.
+
+- [ ] **Next toolchain bump:** clippy on Rust 1.98 flags `chunks_exact_to_as_chunks` in our code (reported
+  by rophy on #228). We pin 1.95, so CI is unaffected until then.
 
 ## Deferred — scoped, not started
 
 - [ ] **iOS app: H.265 between the app and macrdp** — less bandwidth than H.264; the next step if the picture path is worked
   on. Both ends need it; other clients stay on H.264. Details: `ios/README.md`, "Not done yet".
 - [ ] **iOS app: Windows hosts show a garbled picture** — not planned for now, after H.265 if ever. Details: same place.
-- [ ] **Microphone / audio-input redirection (MS-RDPEAI, the `AUDIO_INPUT` DVC) — present the CLIENT's mic as a macOS input device.**
+- [ ] **After 1.0, in this order (from a comparison with another macOS RDP server, 2026-12-27):**
+  1. **Mouse back/forward buttons.** IronRDP already advertises extended-mouse support and delivers
+     `MouseButton::X1`/`X2`, but `input.rs` handles only left, right and middle, so the client's back
+     and forward clicks go nowhere. Post them as macOS buttons 3 and 4 (other-mouse events with the
+     button number set). Small, macrdp-only; 1.0.x.
+  2. **The server certificate's fingerprint in the setup guide**, so a user can check the client's
+     first "unknown certificate" warning instead of clicking through it. Controller UI.
+  3. **Export Diagnostics** in the controller: one zip of the logs, `config.env` and versions, with
+     secrets removed and client addresses optionally masked, to attach to an issue.
+  4. **An RDP password separate from the Mac login password (opt-in, 1.1).** Today NLA checks the
+     Mac account password, so a leaked RDP password also opens the Mac, the Keychain and `sudo`, and
+     the stored secret is the login password. With a separate password (its own Keychain item) and
+     auto-unlock off, the login password needn't be stored at all; auto-unlock would keep needing it.
+     Changes the auth model, so opt-in in 1.x, possibly the default in 2.0.
+  5. **An address allowlist (opt-in), and a startup warning for public addresses.** Accept only the
+     local network and listed ranges (e.g. Tailscale's 100.64.0.0/10, a ZeroTier network), applied to
+     the relay socket's reported address too. Not a default: connecting over the internet on purpose
+     must keep working under the compatibility promise. Log a warning when a connection comes from a
+     public address while no allowlist is set.
+- [ ] **Title Case for buttons, menu items and window titles (#436).** Settings labels stay in sentence
+  case, as in System Settings. Not in Title Case today: "Add app…", "Clear list", "Refresh status",
+  "Edit config.env directly…", "Keep default trigger", "Set Up Remote Desktop preset", and the window
+  titles "Set up macrdp" and "Choose an app to keep Ctrl unmapped in". The English strings are also the
+  lookup keys of the translations, so the four tables change together. After 1.0.
+- [ ] **A slider in the ChatGPT app reverts over macrdp (#437).** Clicks, drags and the arrow keys all
+  revert it. #433 (mouse deltas, in 1.0) may fix the dragging; the reporter was asked to retest after
+  the next release, reporting each separately. The arrow keys suggest a second cause.
+- [ ] **CI: GitHub Actions updates.** harden-runner was pinned at v2.19.4 for months, past the fix for
+  its westus2 DNS bug (harden-runner#708, which dropped git and rustup in block mode); #439 moves it to
+  v2.24.0. v2.24.1 (2026-12-18) can follow once it has been out a couple of weeks. Worth considering:
+  a Dependabot config for the `github-actions` ecosystem only, so pinned actions get update PRs to
+  review.
+
+- [ ] **Pre-existing gaps found reviewing the 79e763a0 rebase (clintcan/IronRDP#3, 2026-11-21).** Not
+  regressions; present on `macrdp` too. (a) After an in-place Deactivation-Reactivation (blank recovery), the
+  UDP tunnel's inbound receiver isn't re-taken (`TunnelInbound::take` runs once per client loop), so data the
+  client sends over the tunnel (EGFX acks once migrated) is dropped. (b) A connection that dies between cookie
+  registration and `mt_on_finalized` leaves its tunnel-bound flag raised (cookie still evicted). (c) The camera
+  enumerator has no per-connection cap on DEVICE_ADDED (URBDRC has `MAX_DEVICE_CHANNELS`). (d) The
+  client-supplied hostname is logged with `%` (log injection).
+
+- [ ] **Windows App (macOS) intermittently doesn't announce client copies to the server — pre-existing,
+  NOT a pin-bump regression.** Found 2026-10-02 while live-testing the bump: after a copy on the MacBook,
+  clicking into the Windows App session sometimes sends no CLIPRDR FormatList at all, so the mini never
+  gets the text (the server logs nothing; the connect-time FormatList does arrive). A/B on the same
+  route: bump build 2/5 sessions delivered, **v0.9.6 1/2 — same failure on the old build**. mini→client
+  direction was fine throughout. Not yet known whether it's purely client-side or something macrdp's
+  handshake could influence (e.g. the connect-time FormatList/ack ordering). Test gotcha: in Terminal,
+  Cmd+V from Windows App arrives as Ctrl+V (`^V`; the Ctrl→Cmd remap is off in terminals) — paste via
+  Edit → Paste, and reset the mini's pasteboard to a marker first, or a stale paste looks like success.
+
+- [ ] **Microphone / audio-input redirection (MS-RDPEAI) — SHIPPED in v0.9.10 (experimental). Still open:
+  adopt upstream `ironrdp-rdpeai` in place of our vendored `audin.rs` (divergence (25)), decided 2026-09-30
+  below; the e258f6a0 bump didn't do it.** (Was: present the CLIENT's mic as a macOS input device.)
   Scoped 2026-07-27, prompted by the A4Tech FHD webcam (`09da:2692`) having a built-in mic:
   none of the three existing channels can carry it — **USB redirection** can't (USB audio streams over
   **isochronous** endpoints; macrdp's URBDRC path is bulk+interrupt only — the isoch gap; this cam's
@@ -435,7 +597,7 @@ then delete; promote a parked item to *In flight* when work actually starts.
   encoder is pointless. The 1+1 redundancy stand-in (above) is the only loss-resilience
   lever reachable for a modern client. Would only reopen with legacy-Windows-8.x test
   machines, which isn't a realistic target. See the "Industry status" + "P2.3 FEC capture
-  RESULT" notes in `docs/rdp-udp-multitransport-feasibility.md` + `vendor/ironrdp-rdpeudp/CLAUDE.md`.
+  RESULT" notes in `docs/rdp-udp-multitransport-feasibility.md` + `vendor/macrdp-rdpeudp/CLAUDE.md`.
 
 - [ ] **Generic USB redirection (MS-RDPEUSB) — FreeRDP: DRIVE MOUNTS ✅✅ (Phase 3.2 bulk). mstsc: ENUMERATES + CONFIGURES + negotiates FORMAT ✅ (2026-07-07); only gap = client doesn't deliver bulk frames (mstsc-side). Remaining: camera-redirection channel, device-class streaming (isoch/interrupt), retract/multi-device.**
   **mstsc now enumerates, configures, and negotiates format end-to-end** (verified camera `09da:2692`
@@ -599,11 +761,18 @@ then delete; promote a parked item to *In flight* when work actually starts.
   into the signature). See `docs/usb-redirection-feasibility.md` +
   [[project_usb_redirection_feasibility]].
 
-- [ ] **Multi-monitor (client-side multi-display).**
-  Extend `--virtual-display` to N monitors. **Blocker:** the git-pinned `ironrdp-acceptor`
-  hardcodes a single-monitor `MonitorLayoutPdu`, so true separate monitors needs an acceptor
-  change. Open design question: true-monitors vs one-big-desktop vs phased. (PAUSED, no code.)
-  Also listed as Tier 3 in the production-readiness roadmap below.
+- [ ] **#321 (rophy): French/British KLID → the Windows `-PC` layouts. Test a Mac client before
+  merging.** Set a French input source on the MacBook Air, connect with Windows App to a test copy of
+  #321, and type rophy's table (6, 8, minus, AltGr+E/0/3): what KLID does Windows App for macOS announce,
+  and do the keys type Mac or Windows French? If Mac clients send 0x040C and expect Mac positions, keep
+  the Mac layout when the client fingerprint says macOS. Review posted 2026-11-27; not in v0.12.0.
+
+- [ ] **Multi-monitor (client-side multi-display), experimental.** Phase 1 shipped in v0.11.0; live
+  layout changes work on mstsc and Windows App on Windows (2026-11-25, branch
+  `feat/multi-monitor-live-layout` + fork branch `macrdp-mm-live-layout`). Next: a faster re-layout
+  (keep unchanged captures, `update_configuration` for the rest); adding or removing a monitor
+  mid-session; the headless modes; windows spread across monitors (window-follow and Ctrl+Alt+G use the
+  primary only); Windows App for macOS. Notes: `docs/multi-monitor-design.md`, "Live layout changes".
 
 - [ ] **Production-readiness roadmap** (scoped 2026-06-29, in progress). What would lift
   macrdp from "polished v0 daily-driver for trusted LANs" to "reliable, secure, unattended
@@ -625,16 +794,14 @@ then delete; promote a parked item to *In flight* when work actually starts.
 
 ## Parked — scoped, low priority
 
-- [x] **Headless-lock arc — LANDED on `main` 2026-07-23 (pending a release tag).** Merged this
-  session: **`--shield-primary`** opt-in lockable headless blanking (#170; single-panel engage
-  #171, @antonmos), the **`Ctrl+Alt+G` majority-area gather** (mostly-off windows now swept),
-  the **`--detach-primary` launchd-restart stopgap for #168** (#169, @antonmos-verified on
-  26.5.2), the **blank-recovery established tier** (#172, @antonmos), plus #165 vd
-  client-resolution auto-adopt and #166 iOS touch-tap fix. All adversarially security-scanned
-  clean. **To run any of it live: signed rebuild+reinstall** (installed v0.9.0 predates them —
-  build the shield helper via `gui/make-shield-helper.sh`; Team ID QGLA89KHM7). Two ship
-  decisions remain the user's: (a) cut a release for the unreleased pile; (b) whether shield
-  should ever become the default over `--capture-primary` (currently opt-in, capture unchanged).
+- [ ] **Lossy audio + `--udp-migrate-egfx` on UDP together.** **Built: clintcan/IronRDP#4** (2026-11-24); see the
+  in-flight list. Left out on purpose: the tunnel's inbound data after an in-place reactivation (design point 8). Today a connection gets one Soft-Sync, and
+  lossy audio takes it, so video stays on TCP. Fix: offer a reliable and a lossy tunnel, then one Soft-Sync
+  with two channel lists. The 2026-11-16 spike showed mstsc opens both tunnels (local stash `spike: second
+  reliable UDP offer`). The listener already keys peers by address; the work is per-tunnel state in
+  `mt/session.rs`, a list-taking `request_soft_sync` in the dvc fork, and per-tunnel recovery. Disconnect must
+  retire both tunnels' bound flags, or the listener reads the idle one as dead. Low value on a LAN, where
+  video over UDP gains little over TCP.
 
 - [ ] **#168 — `--detach-primary` panel-re-enable ROOT FIX (macOS 26.x).** The stopgap (#169,
   above) restarts the process so the CGS disable reverts, but the real fix — re-enabling the
@@ -721,9 +888,19 @@ then delete; promote a parked item to *In flight* when work actually starts.
 
 ## Upstreaming watch (no action unless a release lands)
 
+- **▶ UPDATE 2026-12-03 — supersedes the 2026-09-16 note below.** Four divergences are merged upstream
+  and drop at the next fork rebase (22 → 18): (30) #2465 (glamberson, 41e777e4), (37) #2535 (13a0ffaf),
+  (18) #2577 (5d523a31, closes #1484), (14) #2590 (173761a4, `GraphicsPipelineHandler::accept_capabilities`).
+  At the rebase: (14) needs `h264.rs` to return `client_supports_avc` from the new hook and the bridge flag
+  removed, then a live check (Windows App for Android, or FreeRDP `/gfx:progressive`; Android re-verified
+  on the current build 2026-12-03); (30) check that upstream also skips the credential validator after a
+  failed cookie. Upstream's "Pull request automation" fails on every PR since 2026-12-03 00:02 UTC because
+  GitHub now blocks `pull_request_target` on public repos by default (a Devolutions setting; CI and the
+  bot review still run). Remaining candidates ranked in the `project_upstream_ironrdp_open_prs` memory.
+
 - **▶ UPDATE 2026-09-16 — supersedes the "ZERO open clintcan PRs" note below.** clintcan has 0 open
   upstream PRs and 2 open issues (#1484, #1969). Detail: the `project_upstream_ironrdp_open_prs` memory
-  and the divergence notes in `vendor/ironrdp-server/CLAUDE.md`.
+  and the divergence notes in `docs/ironrdp-divergences.md`.
   - **Divergence (23), second-client preemption, is upstream — with traps.** #1476 MERGED 2026-09-08;
     #1913 MERGED 2026-09-11 replaced its bool with `ConnectionPolicy { Queue (default), Reject, Preempt }`
     via `with_connection_policy`. The bump must add `.with_connection_policy(ConnectionPolicy::Preempt)`
@@ -832,7 +1009,93 @@ then delete; promote a parked item to *In flight* when work actually starts.
   `start(&NegotiatedFormat)`), dropping the hand-rolled `wFormatNo` index logic; (b) past `d471bd06`
   → `main.rs` switches `set_honor_client_desktop_size(bool)` to the builder `with_honor_client_desktop_size`
   (and, once #1404 lands, re-route the shipped `--max-client-size` clamp — currently a local acceptor/server divergence extension, 2026-07-09 — through the upstream `Option<DesktopSize>` honor-size API).
-- [ ] **THE PIN BUMP — scoped 2026-07-08, harvest-triggered, DECIDED: hold for now (do NOT bump
+- [x] **DONE — the e258f6a0 bump shipped in v0.10.0 (#194); history below.** **PIN BUMP a5d1c682 → e258f6a0 — DRY RUN DONE 2026-10-01** (branch `chore/pin-bump-e258f6a0`;
+  391 upstream commits; **no crate version changed**, so only the git revs move).
+  - **3-way merge (old base / our fork / new upstream), conflict hunks:** server **83** (`server.rs` 58,
+    `builder.rs` 14, `lib.rs` 4, `Cargo.toml` 4), rdpdr **39** (`esc/mod.rs` 20 = our smart-card side,
+    `efs.rs` 17 = our server-side decode vs upstream's new `src/server.rs`), acceptor **14**
+    (`connection.rs` 11), dvc **3** (`pdu.rs`, Soft-Sync vs upstream #1584). 139 total.
+  - **Build cascade (forks fail before `src/` compiles):** (1) the dvc fork MUST go — upstream's newer
+    `ironrdp-rdpeusb` needs upstream dvc's `DvcClientProcessor`, and the two-sided `[patch]` forces our old
+    fork on everyone; (2) rdpdr fork: `efs.rs:1606` call now takes 5 args; (3) acceptor fork: connector
+    `step()` gained a 4th param (3 sites) + a method gained an arg (4 sites); (4) with all three swapped
+    for upstream, the vendored server has **37 errors** (`server.rs` 18, `rdpdr.rs` 15, `rdpeusb.rs` 3,
+    `multitransport/mod.rs` 1) — mostly our own fork-only items (fingerprint fields, `ScardControlRequest`,
+    Soft-Sync `TUNNELTYPE_UDPFEC{L,R}` → upstream `SoftSyncTunnelType`), plus upstream removals
+    (`DrdynvcServer::get_channel_id_by_name`, `TsUrbResultPayload::Raw`). `src/` not reached yet.
+  - **Structural:** upstream added `server/src/multitransport.rs` (clashes with our
+    `src/multitransport/` dir — rename ours); upstream now has its OWN `ironrdp-rdpeudp` crate (name
+    clash with `vendor/ironrdp-rdpeudp` — rename via `package =` or drop ours); stray committed
+    `Cargo.toml.orig` in the vendored server to delete.
+  - **Triage correction:** acceptor (3) is only half group-1 — the client MT flags are upstream, but our
+    acceptor-side MT *offer* (`MultitransportOffer`, `multitransport_offered`) isn't (upstream offers via
+    #1951) → goes with the UDP work.
+  - **Order:** drop dvc fork (port Soft-Sync use) → rebase acceptor → rebase rdpdr (keep ESC) → rebase
+    server (group 1 drop, group 3 keep, group 2 as-is, rename multitransport dir) → `src/` →
+    tests → live mstsc/FreeRDP → 48–72 h soak incl. a headless mode → v0.10.0.
+  - **▶ PROGRESS 2026-10-01: code steps DONE** (commits `accaf99`..`134d2e5`): dvc fork shrunk to one
+    addition, acceptor/rdpdr/server re-vendored as upstream-verbatim + our files + marked hooks
+    (`docs/ironrdp-divergences.md`; old log frozen in `docs/ironrdp-divergence-history.md`), `vendor/ironrdp-rdpeudp`
+    → `vendor/macrdp-rdpeudp`, `src/` on the new API (`ConnectionHooks`, builder chain incl.
+    `ConnectionPolicy::Preempt`). 266 tests pass; fmt/clippy/deny clean on macOS; Linux = CI.
+    **NEXT — live tests:** ARC after a process RESTART (upstream HMAC now denies it), Preempt takeover,
+    FreeRDP minimize (upstream now advertises SuppressOutput), `/gfx:progressive` decline, UDP (mstsc
+    migrate-egfx, lossy audio, watchdog), RDPDR mstsc write + smart card, USB SelectConfiguration,
+    audio/AAC, NSCodec on Windows App, iOS taps + horizontal-scroll SIGN; also from the audit
+    caveats: a blank-recovery heal still works with the ARC cookie rotating on each reactivation,
+    the UDP offer still reaches mstsc (it's now gated on the MCS message channel), and no URBDRC
+    decode errors (upstream's stricter isoch-shaped completion decode). Then soak → v0.10.0 → close #182.
+  - **▶ LIVE on the Mac mini 2026-10-01/02** (draft PR #194, entitled build, Windows App + sdl-freerdp from
+    the MacBook). **PASS:** no-AVC `/gfx` client declined + stays up on legacy; FreeRDP minimize now sends
+    SuppressOutput (suppress→resume, IDR on restore); FreeRDP in-process auto-reconnect (2 network drops
+    overnight); Preempt takeover (Windows App evicted FreeRDP with ERRINFO, no ping-pong); Windows App
+    reconnect after a process restart (normal NLA logon, no cookie rejection — a client that PRESENTS a
+    stale cookie is still untested). **Found + fixed on main:** flaky pasteboard tests (#195), blank
+    recovery firing after a slow login (#196, live-verified: 6.7 s login, no reactivation). **Not a
+    regression:** client→mini clipboard intermittently missing on BOTH builds (see Deferred). **Also PASS
+    (10-02):** FreeRDP drive read + write (byte-exact both ways, mkdir/rename/delete; run inside the
+    session via `~/t.sh` — SSH can't touch the NFS mount); audio (Windows App, PCM, clear; FreeRDP
+    negotiated AAC); NSCodec (Windows App with H.264 off: sharp picture, ~1.5 Mbit/s — upstream logs no
+    codec choice, so that's inference + the `conn_test` canary). **Still to do:** mstsc UDP/RDPDR/smart
+    card, USB, iOS. Mini helpers: `~/swap.sh bump|v096`, backups
+    `~/macrdp.app.v0.9.6.prebump.bak` + `config.env.prebump.bak` + plist `.prebump.bak`.
+  - **▶ LIVE 2026-10-28, FreeRDP 3.26 from the MacBook over ZeroTier, build cbd4aff.** **PASS:** H.264
+    (picture live, checked by screenshot); AAC audio (client opened an AAC device, ~1,800 waves, 0
+    decode errors); minimize → 0 bytes in (video paused + audio muted) → restored; drive (3 MB read and
+    2 MB write byte-exact, append, mkdir + nested write, rename, delete — run in-session via
+    `open -a Terminal x.command`, since SSH can't touch the NFS mount); clipboard both ways
+    (sdl-freerdp only announces a local copy on focus-in — client behaviour); Preempt takeover with
+    ERRINFO; `/gfx:progressive` declined to legacy, stayed up.
+  - [x] **FIXED 2026-10-28 (vendored server divergence (30), d1412f7): falls back to a normal logon
+    instead; test `conn_test::a_stale_auto_reconnect_cookie_falls_back_to_a_normal_logon`, mutation-checked;
+    live-verified on the mini (restart under FreeRDP → one reconnect, normal logon, H.264, no lockout;
+    rollback `~/macrdp.app.bump-cbd4aff.bak`). Raised upstream 2026-10-29 as Devolutions/IronRDP#2280 (fix + test on local IronRDP branch `scratch/arc-fallback`, PR on request); drop (30) once the pin carries a fix. Still to do: check mstsc.**
+    Original report — **REGRESSION: a stale auto-reconnect cookie after a server restart denies the
+    connection, evicts the live session and locks out the client's IP.** Repro: FreeRDP with
+    `+auto-reconnect` connected, `launchctl kickstart -k` the agent. The client auto-reconnects
+    presenting its old cookie; CredSSP succeeds (`auth outcome=success`), then
+    `verify_auto_reconnect_cookie` fails → `send_access_denied` + `ServerError("cookie rejected")`
+    (`crates/ironrdp-server/src/server.rs` ~4577, (clintcan/IronRDP)). FreeRDP keeps the cookie and retries ~3/s with its
+    counter stuck at 0, and each try ends errored in < 1 s, so `auth_guard::classify_outcome` counts
+    it as a Failure → `reject reason=lockout` after 5 (30 s, then 59 s), blocking every client from
+    that IP. Preempt runs before the cookie check, so each try also EVICTS whoever is connected. `main`
+    is unaffected (its div 13 never validated the returning cookie). Likely fix: on an invalid cookie,
+    fall back to a normal logon (`is_auto_reconnect = false`, so the credential path still runs)
+    instead of denying — check MS-RDPBCGR's ARC rules first, and raise it upstream. mstsc likely hits
+    it too (it presents the cookie on auto-reconnect) — verify when at the Windows machine.
+  - [ ] **After the bump lands: lock the vendor-crate CI steps (supply chain).** *(2026-11-20, #225:
+    the server step now runs `--locked` on a checkout of clintcan/IronRDP; the rdpeudp step is left.)*
+    The rdpeudp step, and
+    the `ironrdp-server` unit-test step from #228, ran `cargo test --manifest-path vendor/…`
+    with no `--locked` and no committed lockfile (`.gitignore` has `vendor/*/Cargo.lock`), so every CI
+    run resolves crates.io fresh ("Locking 377 packages to latest…") and would execute a newly
+    published malicious release. Contained (no secrets, `contents: read`, harden-runner audit-only,
+    rust-cache keyed per job so release builds don't restore it), but unvetted code still runs.
+    Fix: un-ignore + commit those two `Cargo.lock`s, generated once against the new pin, and add
+    `--locked` to both steps; refresh them whenever a vendored crate changes. Running the server tests
+    from the root lockfile instead doesn't work: `cargo test -p ironrdp-server --lib --locked` fails
+    with "requires dev-dependencies and is not a member of the workspace" (checked 2026-10-27).
+- [x] **DONE — the e258f6a0 bump shipped in v0.10.0 (#194); history below.** **THE PIN BUMP — scoped 2026-07-08, harvest-triggered, DECIDED: hold for now (do NOT bump
   opportunistically).** Current pin `879ffed` (2026-05-25, ~6 wk stale); a bump is all-or-nothing
   (15 git pins + all 6 vendor forks are version-coupled; breaking `core 0.1→0.2` / `pdu 0.7→0.8` /
   `dvc 0.5→0.7` / `server 0.10→0.12`) and churns every vendored crate, so it runs as its OWN
@@ -866,7 +1129,7 @@ then delete; promote a parked item to *In flight* when work actually starts.
   (do NOT file a competing PR): (a) the ironrdp-server seam = uchouT's OPEN PR #1417 (adds
   ServerBuilder::with_usb_factory + src/urbdrc.rs + UsbDeviceHandle + per-device backend — near-exact
   match to div 16; blocked by #1416, stale 07-15); (b) when #1417+#1394 merge + pin bump, macrdp adopts
-  upstream's with_usb_factory/UsbDeviceHandle/backend and DELETES vendor/ironrdp-server/src/rdpeusb.rs.
+  upstream's with_usb_factory/UsbDeviceHandle/backend and DELETES crates/ironrdp-server/src/rdpeusb.rs (clintcan/IronRDP).
   Only constructive move for us: VALIDATE #1417 from macrdp's real-URBDRC-server perspective (like the
   #1509 validation) once it's unblocked. Track it, don't file. Pin-bump-era adoption. -->
   clipboard, RDPDR, blank-recovery, USB if entitled) → ship as its own release with nothing else

@@ -33,6 +33,8 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <dispatch/dispatch.h>
+#include <libproc.h>
+#include <sys/proc_info.h>
 
 #include "macrdp_mic_ring.h"
 
@@ -118,15 +120,42 @@ static uint64_t gRetireGraceTicks = 0;       // 500 ms in host ticks (set at Ini
 static dispatch_queue_t gFeedQueue = NULL;
 static dispatch_source_t gFeedTimer = NULL;
 
+// "Show only during a session" (#374, opt-in). When on, the plug-in lists its
+// device only while macrdp feeds it (a client redirects its mic), while an app
+// is still recording from it, and for kHideGraceSeconds after both end, so a
+// quick reconnect doesn't make it disappear and reappear. The setting is a
+// custom property on the plug-in object that the controller sets; coreaudiod's
+// per-plug-in storage keeps it across restarts. Off: the device is always listed.
+#define kPropertyOnlyInSession   ((AudioObjectPropertySelector)'mrOS')
+#define kStorageKeyOnlyInSession CFSTR("ShowOnlyDuringSession")
+#define kHideGraceSeconds        5.0
+static _Atomic Boolean gOnlyInSession = false;
+static _Atomic Boolean gDeviceListed = true;
+static uint64_t gLastNeededAt = 0;           // feed queue only
+static uint64_t gHideGraceTicks = 0;         // set at Initialize
+
 static void ensure_log(void) {
     if (gLog == NULL) {
         gLog = os_log_create("com.clintcan.macrdp.mic", "plugin");
     }
 }
 
+// The console user (owner of /dev/console), or -1 at the login window. macrdp
+// runs in that user's session, so only a feed that user owns is macrdp's: the
+// segment name is global, and any account can create a well-formed one.
+static int console_uid(void) {
+    struct stat st;
+    if (stat("/dev/console", &st) != 0 || st.st_uid == 0) {
+        return -1;
+    }
+    return (int)st.st_uid;
+}
+
 // Read-only map of the segment the name currently refers to, or NULL. Rejects
 // anything that isn't a well-formed version-2 ring: wrong size, writable by
-// anyone but its owner, or a header whose sizes differ from this build's. The IO
+// anyone but its owner, not owned by the console user (another account could
+// otherwise feed audio into the device), or a header whose sizes differ from
+// this build's. The IO
 // path then indexes with the compile-time constants, never the header's values.
 // Runs on the feed queue — blocking syscalls are fine here.
 static MacrdpMicRing* feed_map(void) {
@@ -142,10 +171,12 @@ static MacrdpMicRing* feed_map(void) {
     }
     // Log a rejection once, not on every tick while it persists.
     static Boolean sLoggedReject = false;
-    if ((size_t)st.st_size < sizeof(MacrdpMicRing) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0) {
+    int console = console_uid();
+    if ((size_t)st.st_size < sizeof(MacrdpMicRing) || (st.st_mode & (S_IWGRP | S_IWOTH)) != 0 ||
+        console < 0 || st.st_uid != (uid_t)console) {
         if (!sLoggedReject) {
-            os_log(gLog, "macrdp-mic: ignoring a feed with size %lld / mode %o",
-                   (long long)st.st_size, (unsigned)(st.st_mode & 0777));
+            os_log(gLog, "macrdp-mic: ignoring a feed with size %lld / mode %o / owner %d (console %d)",
+                   (long long)st.st_size, (unsigned)(st.st_mode & 0777), (int)st.st_uid, console);
             sLoggedReject = true;
         }
         close(fd);
@@ -199,8 +230,43 @@ static void feed_publish(MacrdpMicRing* next) {
     }
 }
 
+// Tell coreaudiod the plug-in's device list changed.
+static void notify_device_list(void) {
+    if (gHost == NULL) {
+        return;
+    }
+    const AudioObjectPropertyAddress changed[2] = {
+        { kAudioPlugInPropertyDeviceList, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+        { kAudioObjectPropertyOwnedObjects, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain },
+    };
+    gHost->PropertiesChanged(gHost, kAudioObjectPlugInObject, 2, changed);
+}
+
+// Decide whether the device should be listed. Feed queue only.
+static void visibility_tick(void) {
+    Boolean want = true;
+    if (atomic_load(&gOnlyInSession)) {
+        pthread_mutex_lock(&gStateMutex);
+        Boolean running = gDeviceRunning;
+        pthread_mutex_unlock(&gStateMutex);
+        uint64_t now = mach_absolute_time();
+        if (running || atomic_load_explicit(&gRing, memory_order_acquire) != NULL ||
+            feed_current_session_id() != 0) {
+            gLastNeededAt = now;
+        }
+        want = gLastNeededAt != 0 && now - gLastNeededAt < gHideGraceTicks;
+    }
+    if (want != atomic_load(&gDeviceListed)) {
+        atomic_store(&gDeviceListed, want);
+        os_log(gLog, "macrdp-mic: device %{public}s",
+               !want ? "hidden (no session)" : atomic_load(&gOnlyInSession) ? "listed (session)" : "listed");
+        notify_device_list();
+    }
+}
+
 // Once a second on the feed queue, and once more on StartIO.
 static void feed_tick(void) {
+    visibility_tick();
     if (gRetired != NULL) {
         // Unmap a retired mapping only once it has been retired for 500 ms — far
         // longer than any IO cycle that loaded the pointer before the swap. Until
@@ -397,6 +463,18 @@ static OSStatus MacRDPMic_Initialize(AudioServerPlugInDriverRef inDriver, AudioS
     Float64 nanosPerFrame = 1.0e9 / kSampleRate;
     gHostTicksPerFrame = nanosPerFrame * (Float64)tb.denom / (Float64)tb.numer;
     gRetireGraceTicks = (uint64_t)(500.0e6 * (Float64)tb.denom / (Float64)tb.numer);
+    gHideGraceTicks = (uint64_t)(kHideGraceSeconds * 1.0e9 * (Float64)tb.denom / (Float64)tb.numer);
+
+    CFPropertyListRef stored = NULL;
+    if (gHost->CopyFromStorage(gHost, kStorageKeyOnlyInSession, &stored) == noErr && stored != NULL) {
+        if (CFGetTypeID(stored) == CFBooleanGetTypeID()) {
+            atomic_store(&gOnlyInSession, CFBooleanGetValue((CFBooleanRef)stored));
+        }
+        CFRelease(stored);
+    }
+    // Start hidden when the setting is on; the first tick lists the device if a
+    // session is already feeding it.
+    atomic_store(&gDeviceListed, !atomic_load(&gOnlyInSession));
 
     feed_start_timer();
 
@@ -452,6 +530,8 @@ static Boolean plugin_has_property(const AudioObjectPropertyAddress* a) {
         case kAudioPlugInPropertyDeviceList:
         case kAudioPlugInPropertyTranslateUIDToDevice:
         case kAudioPlugInPropertyResourceBundle:
+        case kAudioObjectPropertyCustomPropertyInfoList:
+        case kPropertyOnlyInSession:
             return true;
         default:
             return false;
@@ -529,12 +609,12 @@ static OSStatus MacRDPMic_IsPropertySettable(AudioServerPlugInDriverRef inDriver
     if (inAddress == NULL || outIsSettable == NULL) {
         return kAudioHardwareIllegalOperationError;
     }
-    // Nothing is client-settable — the format + rate are fixed. Stream
-    // "IsActive" could be settable, but we keep the single stream always active.
+    // Only the plug-in's "show only during a session" setting is client-settable;
+    // the format + rate are fixed, and the single stream stays active.
     if (!MacRDPMic_HasProperty(inDriver, inObjectID, inClientProcessID, inAddress)) {
         return kAudioHardwareUnknownPropertyError;
     }
-    *outIsSettable = false;
+    *outIsSettable = inObjectID == kObjectID_PlugIn && inAddress->mSelector == kPropertyOnlyInSession;
     return noErr;
 }
 
@@ -552,9 +632,14 @@ static OSStatus property_size(AudioObjectID inObjectID, const AudioObjectPropert
                     *outSize = sizeof(CFStringRef); return noErr;
                 case kAudioObjectPropertyOwnedObjects:
                 case kAudioPlugInPropertyDeviceList:
-                    *outSize = sizeof(AudioObjectID); return noErr; // one device
+                    // One device, or none while hidden.
+                    *outSize = atomic_load(&gDeviceListed) ? sizeof(AudioObjectID) : 0; return noErr;
                 case kAudioPlugInPropertyTranslateUIDToDevice:
                     *outSize = sizeof(AudioObjectID); return noErr;
+                case kAudioObjectPropertyCustomPropertyInfoList:
+                    *outSize = sizeof(AudioServerPlugInCustomPropertyInfo); return noErr;
+                case kPropertyOnlyInSession:
+                    *outSize = sizeof(CFPropertyListRef); return noErr;
                 default: return kAudioHardwareUnknownPropertyError;
             }
         case kObjectID_Device:
@@ -658,10 +743,27 @@ static OSStatus MacRDPMic_GetPropertyData(AudioServerPlugInDriverRef inDriver, A
                     *(CFStringRef*)outData = CFStringCreateWithCString(NULL, "", kCFStringEncodingUTF8); break;
                 case kAudioObjectPropertyOwnedObjects:
                 case kAudioPlugInPropertyDeviceList:
-                    *(AudioObjectID*)outData = kObjectID_Device; need = sizeof(AudioObjectID); break;
+                    // `need` is 0 while the device is hidden: write nothing.
+                    if (need == sizeof(AudioObjectID)) {
+                        *(AudioObjectID*)outData = kObjectID_Device;
+                    }
+                    break;
+                case kAudioObjectPropertyCustomPropertyInfoList: {
+                    AudioServerPlugInCustomPropertyInfo* info = (AudioServerPlugInCustomPropertyInfo*)outData;
+                    info->mSelector = kPropertyOnlyInSession;
+                    info->mPropertyDataType = kAudioServerPlugInCustomPropertyDataTypeCFPropertyList;
+                    info->mQualifierDataType = kAudioServerPlugInCustomPropertyDataTypeNone;
+                    break;
+                }
+                case kPropertyOnlyInSession:
+                    // The caller releases the returned object.
+                    *(CFPropertyListRef*)outData =
+                        CFRetain(atomic_load(&gOnlyInSession) ? kCFBooleanTrue : kCFBooleanFalse);
+                    break;
                 case kAudioPlugInPropertyTranslateUIDToDevice:
                     // The qualifier is the requested device-UID CFString.
-                    *(AudioObjectID*)outData = kObjectID_Device;
+                    *(AudioObjectID*)outData =
+                        atomic_load(&gDeviceListed) ? kObjectID_Device : kAudioObjectUnknown;
                     if (inQualifierDataSize == sizeof(CFStringRef) && inQualifierData != NULL) {
                         CFStringRef want = *(const CFStringRef*)inQualifierData;
                         CFStringRef ours = CFSTR(kDeviceUID);
@@ -776,10 +878,33 @@ static OSStatus MacRDPMic_GetPropertyData(AudioServerPlugInDriverRef inDriver, A
 }
 
 static OSStatus MacRDPMic_SetPropertyData(AudioServerPlugInDriverRef inDriver, AudioObjectID inObjectID, pid_t inClientProcessID, const AudioObjectPropertyAddress* inAddress, UInt32 inQualifierDataSize, const void* inQualifierData, UInt32 inDataSize, const void* inData) {
-    (void)inDriver; (void)inObjectID; (void)inClientProcessID; (void)inAddress;
-    (void)inQualifierDataSize; (void)inQualifierData; (void)inDataSize; (void)inData;
-    // Nothing settable.
-    return kAudioHardwareUnsupportedOperationError;
+    (void)inDriver; (void)inQualifierDataSize; (void)inQualifierData;
+    if (inAddress == NULL || inObjectID != kObjectID_PlugIn || inAddress->mSelector != kPropertyOnlyInSession) {
+        return kAudioHardwareUnsupportedOperationError;
+    }
+    if (inDataSize != sizeof(CFPropertyListRef) || inData == NULL) {
+        return kAudioHardwareBadPropertySizeError;
+    }
+    CFPropertyListRef value = *(const CFPropertyListRef*)inData;
+    if (value == NULL || CFGetTypeID(value) != CFBooleanGetTypeID()) {
+        return kAudioHardwareIllegalOperationError;
+    }
+    // Only the console user (or root) may change it: another account could
+    // otherwise hide the device from the person at the Mac.
+    struct proc_bsdshortinfo info;
+    int console = console_uid();
+    if (proc_pidinfo(inClientProcessID, PROC_PIDT_SHORTBSDINFO, 0, &info, sizeof(info)) != (int)sizeof(info) ||
+        (info.pbsi_uid != 0 && (console < 0 || info.pbsi_uid != (uid_t)console))) {
+        os_log(gLog, "macrdp-mic: refusing the session-only setting from pid %d (not the console user)",
+               (int)inClientProcessID);
+        return kAudioHardwareIllegalOperationError;
+    }
+    Boolean on = CFBooleanGetValue((CFBooleanRef)value);
+    atomic_store(&gOnlyInSession, on);
+    gHost->WriteToStorage(gHost, kStorageKeyOnlyInSession, value);
+    os_log(gLog, "macrdp-mic: show only during a session: %{public}s", on ? "on" : "off");
+    dispatch_async(gFeedQueue, ^{ visibility_tick(); });
+    return noErr;
 }
 
 // ===========================================================================

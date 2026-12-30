@@ -4,14 +4,11 @@
 //! function, drops a parameter, returns a different type), update only this
 //! file.
 //!
-//! Why this exists: `NSCursor.currentSystemCursor` returns the calling
-//! *process's* NSCursor stack, not the cursor the WindowServer is actually
-//! compositing on screen. macrdp's process never installs an I-beam or
-//! crosshair, so NSCursor just keeps reporting the default arrow — even when
-//! the user is typing in a Safari text field and the screen shows an I-beam,
-//! or when `screencapture -i` has put a crosshair on screen. The
-//! WindowServer's connection exposes the real composited cursor via the
-//! private functions below.
+//! Why this exists: the WindowServer's connection exposes the cursor it is
+//! actually compositing on screen, as raw pixels with the hotspot, via the
+//! private functions below. `NSCursor.currentSystemCursor` (the fallback in
+//! `cursor/mod.rs`) also returns cursors set by other processes, but only as
+//! an `NSImage` that must be drawn into a bitmap first.
 //!
 //! Symbols live in `/System/Library/PrivateFrameworks/SkyLight.framework`,
 //! aren't exported in the framework's `.tbd` stub, and weren't kept under
@@ -49,7 +46,8 @@ type SLSGetGlobalCursorDataSizeFn = unsafe extern "C" fn(CGSConnectionID, *mut c
 //   bits_per_component: OUT bits per component (typically 8)
 // Pixel format in memory is little-endian BGRA premultiplied — i.e., the
 // CG-native bitmap layout (kCGBitmapByteOrder32Little |
-// kCGImageAlphaPremultipliedFirst). Byte 0 of each pixel is blue.
+// kCGImageAlphaPremultipliedFirst). Byte 0 of each pixel is blue. Rows are
+// top-down: row 0 holds the arrow's tip.
 type SLSGetGlobalCursorDataFn = unsafe extern "C" fn(
     CGSConnectionID,
     *mut c_void,
@@ -94,26 +92,59 @@ fn cursor_data_fn() -> Option<SLSGetGlobalCursorDataFn> {
 /// Snapshot the real WindowServer cursor.
 ///
 /// Returns `(rgba_unpremult, width, height, hot_x, hot_y)`. The pixel
-/// buffer is tightly packed, top-down, RGBA with non-premultiplied alpha
-/// — exactly what `RGBAPointer` wants. Returns `None` if any private
-/// symbol is missing or any SLS call fails.
-pub fn copy_current_system_cursor() -> Option<(Vec<u8>, u16, u16, u16, u16)> {
-    let main_conn = main_connection_fn()?;
-    let size_fn = cursor_data_size_fn()?;
-    let data_fn = cursor_data_fn()?;
+/// buffer is tightly packed, top-down, RGBA with non-premultiplied alpha.
+/// Returns `None` if any private symbol is missing or any SLS call fails.
+/// What SkyLight gave for the current cursor.
+pub enum SkyLightCursor {
+    /// RGBA bytes, width, height, hotspot x, hotspot y.
+    Cursor((Vec<u8>, u16, u16, u16, u16)),
+    /// A cursor larger than the RDP pointer allows (an animated cursor's frames
+    /// stacked in one image): worth the `NSCursor` fallback.
+    TooLarge,
+    /// No usable cursor (a failed call, an empty or unexpected image). The
+    /// caller keeps the last shape: `NSCursor` doesn't know when an app has
+    /// hidden the cursor, so falling back here showed the arrow over full-screen
+    /// video.
+    Unavailable,
+}
+
+pub fn copy_current_system_cursor() -> SkyLightCursor {
+    match read_system_cursor() {
+        Ok(cursor) => SkyLightCursor::Cursor(cursor),
+        Err(Rejected::TooLarge) => SkyLightCursor::TooLarge,
+        Err(Rejected::Unavailable) => SkyLightCursor::Unavailable,
+    }
+}
+
+enum Rejected {
+    TooLarge,
+    Unavailable,
+}
+
+/// Whether a width or height SkyLight reports is too large for the RDP pointer
+/// (more than 256) rather than missing.
+fn too_large(w: i64, h: i64) -> bool {
+    (w > 256 && h >= 1) || (h > 256 && w >= 1)
+}
+
+fn read_system_cursor() -> Result<(Vec<u8>, u16, u16, u16, u16), Rejected> {
+    use Rejected::Unavailable;
+    let main_conn = main_connection_fn().ok_or(Unavailable)?;
+    let size_fn = cursor_data_size_fn().ok_or(Unavailable)?;
+    let data_fn = cursor_data_fn().ok_or(Unavailable)?;
 
     unsafe {
         let cid = main_conn();
 
         let mut data_size: c_int = 0;
         if size_fn(cid, &mut data_size) != 0 || data_size <= 0 {
-            return None;
+            return Err(Unavailable);
         }
         // Refuse absurd sizes — RDP pointers cap at 256x256x4 = 256 KiB
         // plus a generous margin. Anything wildly bigger is a wire-format
         // mismatch we'd rather skip than honour.
         if data_size as usize > 1024 * 1024 {
-            return None;
+            return Err(Unavailable);
         }
 
         let mut buf = vec![0u8; data_size as usize];
@@ -143,64 +174,74 @@ pub fn copy_current_system_cursor() -> Option<(Vec<u8>, u16, u16, u16, u16)> {
             &mut bits_per_component,
         );
         if err != 0 {
-            return None;
+            return Err(Unavailable);
         }
 
         let w = rect.size.width.round() as i64;
         let h = rect.size.height.round() as i64;
+        if too_large(w, h) {
+            return Err(Rejected::TooLarge);
+        }
         if !(1..=256).contains(&w) || !(1..=256).contains(&h) {
-            return None;
+            return Err(Unavailable);
         }
         let w = w as usize;
         let h = h as usize;
         let row_bytes = row_bytes as usize;
         if row_bytes < w * 4 {
-            return None;
+            return Err(Unavailable);
         }
         // Sanity: BGRA premultiplied is what we expect (depth=32, comps=4,
         // bpc=8). If macOS ever returns something different — say a 16bpc
         // HDR cursor — skip rather than emit garbled colors.
         if depth != 32 || components != 4 || bits_per_component != 8 {
-            return None;
+            return Err(Unavailable);
         }
         if size_inout as usize > buf.len() {
-            return None;
+            return Err(Unavailable);
         }
 
-        // BGRA premult (host-endian little, so memory bytes are B,G,R,A)
-        // → RGBA non-premult, tightly packed.
-        //
-        // SLS lays the buffer out bottom-up (row 0 of `buf` = bottom
-        // scan-line of the cursor) — same convention as BMP/DIB and
-        // RDP wire-format pointers. The NSCursor fallback path produces
-        // top-down R,G,B,A and that's what mstsc/FreeRDP have been
-        // rendering correctly, so we feed `RGBAPointer` top-down too.
-        // Read source rows in reverse to flip into top-down.
-        let mut out = Vec::with_capacity(w * h * 4);
-        for row in 0..h {
-            let src_row_idx = h - 1 - row;
-            let src_row_start = src_row_idx * row_bytes;
-            if src_row_start + w * 4 > buf.len() {
-                return None;
-            }
-            let src_row = &buf[src_row_start..src_row_start + w * 4];
-            for px in src_row.chunks_exact(4) {
-                let b = px[0];
-                let g = px[1];
-                let r = px[2];
-                let a = px[3];
-                let (r, g, b) = un_premultiply(r, g, b, a);
-                out.push(r);
-                out.push(g);
-                out.push(b);
-                out.push(a);
-            }
-        }
+        let out = bgra_premultiplied_to_rgba(&buf, row_bytes, w, h).ok_or(Unavailable)?;
 
         let hot_x = hot.x.round().max(0.0).min(f64::from(u16::MAX)) as u16;
         let hot_y = hot.y.round().max(0.0).min(f64::from(u16::MAX)) as u16;
-        Some((out, w as u16, h as u16, hot_x, hot_y))
+        Ok((out, w as u16, h as u16, hot_x, hot_y))
     }
+}
+
+/// Premultiplied BGRA rows `row_bytes` apart → tightly packed straight RGBA,
+/// keeping the row order.
+fn bgra_premultiplied_to_rgba(buf: &[u8], row_bytes: usize, w: usize, h: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(w * h * 4);
+    for row in 0..h {
+        let start = row * row_bytes;
+        let src = buf.get(start..start + w * 4)?;
+        for &[b, g, r, a] in src.as_chunks::<4>().0 {
+            let (r, g, b) = un_premultiply(r, g, b, a);
+            out.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    Some(out)
+}
+
+/// Tightly-packed RGBA from premultiplied RGBA rows with stride `row_bytes`
+/// (the NSCursor fallback in `mod.rs` draws into a premultiplied bitmap).
+pub(super) fn rgba_premultiplied_to_rgba(
+    buf: &[u8],
+    row_bytes: usize,
+    w: usize,
+    h: usize,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(w * h * 4);
+    for row in 0..h {
+        let start = row * row_bytes;
+        let src = buf.get(start..start + w * 4)?;
+        for &[r, g, b, a] in src.as_chunks::<4>().0 {
+            let (r, g, b) = un_premultiply(r, g, b, a);
+            out.extend_from_slice(&[r, g, b, a]);
+        }
+    }
+    Some(out)
 }
 
 fn un_premultiply(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8) {
@@ -214,5 +255,49 @@ fn un_premultiply(r: u8, g: u8, b: u8, a: u8) -> (u8, u8, u8) {
             let b = ((b as u32 * 255 + a_u / 2) / a_u).min(255) as u8;
             (r, g, b)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bgra_premultiplied_to_rgba, rgba_premultiplied_to_rgba};
+
+    #[test]
+    fn conversion_swaps_to_rgb_unpremultiplies_and_keeps_row_order() {
+        // 1x2 with an 8-byte stride: opaque red on top, then blue premultiplied at A=128.
+        let buf = [0, 0, 255, 255, 9, 9, 9, 9, 128, 0, 0, 128, 9, 9, 9, 9];
+        let out = bgra_premultiplied_to_rgba(&buf, 8, 1, 2).unwrap();
+        assert_eq!(out, vec![255, 0, 0, 255, 0, 0, 255, 128]);
+    }
+
+    /// Only a cursor larger than the RDP pointer earns the NSCursor fallback; an
+    /// empty or missing one doesn't (it keeps the last shape, which matters
+    /// while an app hides the cursor).
+    #[test]
+    fn only_an_oversized_cursor_is_too_large() {
+        assert!(
+            super::too_large(28, 600),
+            "an animated cursor's frame strip"
+        );
+        assert!(super::too_large(300, 300));
+        assert!(!super::too_large(28, 40));
+        assert!(!super::too_large(256, 256));
+        assert!(!super::too_large(0, 0), "an empty cursor isn't too large");
+        assert!(!super::too_large(0, 600));
+        assert!(!super::too_large(600, 0));
+    }
+
+    #[test]
+    fn short_buffer_is_rejected() {
+        assert_eq!(bgra_premultiplied_to_rgba(&[0; 11], 8, 1, 2), None);
+        assert_eq!(rgba_premultiplied_to_rgba(&[0; 11], 8, 1, 2), None);
+    }
+
+    #[test]
+    fn rgba_conversion_unpremultiplies_and_keeps_row_order() {
+        // 1x2 with an 8-byte stride: opaque red on top, then blue premultiplied at A=128.
+        let buf = [255, 0, 0, 255, 9, 9, 9, 9, 0, 0, 128, 128, 9, 9, 9, 9];
+        let out = rgba_premultiplied_to_rgba(&buf, 8, 1, 2).unwrap();
+        assert_eq!(out, vec![255, 0, 0, 255, 0, 0, 255, 128]);
     }
 }

@@ -17,21 +17,77 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
 --bind 0.0.0.0:3390       # listen address
 --username NAME           # default: $USER
 --password PASS           # avoid the interactive prompt (logs are warned)
+--password-file PATH      # read the password from a file (not visible in `ps`); the file
+                          #   must be yours with mode 600 and no ACL, else macrdp refuses
+                          #   it. Only a regular file: pipes, `<(...)` and /dev/stdin are
+                          #   refused.
+                          #   Config key PASSWORD_FILE (turns the USE_KEYCHAIN default off;
+                          #   an explicit USE_KEYCHAIN=1 with it is an error)
 --skip-auth               # bypass PAM (also skips password validation)
---width  / --height       # override autodetected display size
+--width  / --height       # override autodetected display size. With --virtual-display
+                          #   (VD_WIDTH/VD_HEIGHT) the display's starting size; with
+                          #   client-resolution auto-adopt on (the default) it starts
+                          #   instead at the last size it was re-moded to, kept in
+                          #   ~/Library/Application Support/macrdp/last-session-size,
+                          #   so a returning client's first connect needs no re-mode
+                          #   (that first connect took ~16 s instead of <1 s). Delete
+                          #   the file to start at VD_WIDTH/VD_HEIGHT again.
 --hidpi                   # capture the primary display at backing (Retina) pixels
                           #   instead of logical points (~4x pixels; crisp; best
-                          #   with --enable-h264). Ignored with --width/--height
+                          #   with H.264). Ignored with --width/--height
                           #   or --virtual-display. macOS-only. Also disables live
                           #   client-driven resize (a resized client window is
                           #   silently ignored) — resize needs the client-resolution
                           #   auto-adopt path, which --hidpi pins off, same as it
                           #   pins the initial connect-time size.
---fps N                   # default 60 with --enable-h264, else 15
+--virtual-display-hidpi   # make the --virtual-display a Retina-style 2x display.
+                          #   The session size (--width/--height, or what the
+                          #   client requests) is its PIXEL count; macOS lays the
+                          #   UI out at half that in points — e.g. a client asking
+                          #   for 3456x2168 gets a sharp desktop that looks like
+                          #   1728x1084. Set VD_WIDTH/VD_HEIGHT to twice the size
+                          #   you want the UI to look. Scales for session widths of
+                          #   ~1440-4096 px; outside that macOS runs it 1:1 (logged
+                          #   as a warning). ~4x the pixels of the same apparent
+                          #   size without it. Live resize and auto-adopt keep
+                          #   working. Needs --virtual-display. Config: VD_HIDPI=1.
+                          #   The client must request Retina pixels (Windows App:
+                          #   "Optimize for Retina displays"); a client asking for
+                          #   point-size resolution gets UI twice as big.
+--virtual-display-hidpi=auto # the display stays HiDPI; each connection picks
+                          #   the UI scale from the client's announced desktop
+                          #   scale factor (Client Core Data). A 2x client (scale
+                          #   >= 200; Windows App with "Optimize for Retina
+                          #   displays") gets the UI at half its size, captured
+                          #   1:1; any other client gets the UI at its own size,
+                          #   captured down from the 2x backing. Normal-size UI
+                          #   either way. 1x clients wider than ~2048 px fall back
+                          #   to half-size UI. Config: VD_HIDPI=auto.
+--multi-monitor           # EXPERIMENTAL (docs/multi-monitor-design.md). One remote monitor per
+                          #   client monitor (mstsc "Use all my monitors"): the
+                          #   --virtual-display serves the client's primary monitor
+                          #   and macrdp adds a virtual display per other monitor,
+                          #   arranged like the client's, right of the Mac's own
+                          #   displays. The size cap applies per monitor. Needs
+                          #   --virtual-display; refused with the headless modes and
+                          #   --no-client-resolution for now. With
+                          #   --virtual-display-hidpi, multi-monitor sessions run at 1x
+                          #   and one-monitor sessions keep the HiDPI behaviour.
+                          #   Each monitor gets its own capture and H.264 surface
+                          #   (needs H.264 for that; otherwise legacy bitmaps).
+                          #   A layout the client changes mid-session (a monitor's
+                          #   resolution, say) is applied in place, 2-6 s after the
+                          #   client reports it. Works live on mstsc and Windows App
+                          #   on Windows with two monitors. Config: MULTI_MONITOR=1.
+                          #   MACRDP_MULTI_MONITOR_MAX (config MULTI_MONITOR_MAX,
+                          #   1-16) overrides the most monitors a mid-session layout
+                          #   may have (default: the session's count, at least 2).
+--fps N                   # default 60, or 15 with --no-h264
 --cursor-scale MULT       # pointer size multiplier (default 1.0 = native macOS
                           #   size, hotspot-exact). Bump (e.g. 1.5/2.0) if your
                           #   client upscales the desktop but draws the pointer
                           #   at native pixels, making it look small.
+                          #   Config key: CURSOR_SCALE.
 --keyboard-layout SPEC    # Force a non-US layout (name like `french`/`de`/
                           #   `azerty`, a Windows KLID like 0x040C, or a macOS
                           #   input-source id) instead of auto-detecting from the
@@ -50,10 +106,26 @@ Useful CLI flags (see `src/main.rs::Args` for the full set):
                           #   Ctrl+click on a link opens it in a new tab instead
                           #   of a secondary click (right/middle click and
                           #   scroll keep the real modifiers). macOS-only.
+--alt-q-quit              # Deliver Option+Q (Alt+Q from the client) as Cmd+Q
+                          #   so a Windows client can quit the focused app
+                          #   without the Windows key. Off by default. Plain
+                          #   Option only (Option+Shift+Q is NOT sent as
+                          #   Cmd+Shift+Q = log out). Config ALT_Q_QUIT=1.
+                          #   macOS-only.
 --no-remap-apps LIST      # Comma-separated bundle ids where --map-ctrl-to-cmd is
                           #   suppressed, on top of the built-in terminal list —
                           #   for editors with an embedded terminal that can't be
                           #   auto-detected (e.g. com.microsoft.VSCode). macOS-only.
+--reverse-scroll          # Reverse the mouse-wheel direction (both axes) for the
+                          #   remote session. For a Mac with natural scrolling on,
+                          #   where a local tool (LinearMouse etc.) un-reverses the
+                          #   physical wheel but can't see macrdp's scroll events.
+                          #   Off by default. Config: REVERSE_SCROLL=1. macOS-only.
+--enable-mac-pointer-moves # Send the Mac pointer position to the client when the
+                          #   pointer moves on the Mac (local mouse or trackpad,
+                          #   an app that warps it), not by the client's input.
+                          #   Off by default: tested with mstsc only.
+                          #   Config: ENABLE_MAC_POINTER_MOVES=1. macOS-only.
 MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   held modifiers are presumed stale and cleared on the
                           #   next input event (a key-up lost when the client lost
@@ -61,6 +133,24 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   secondary click). 0 disables the idle trigger; the
                           #   per-connection reset still applies. Independent of
                           #   --map-ctrl-to-cmd.
+MACRDP_TCP_DROP_SECS=10   # config TCP_DROP_SECS: drop an RDP connection after
+                          #   about this many seconds without hearing from the
+                          #   client (TCP keepalive, plus a limit on unacknowledged
+                          #   data, which can take a few seconds longer). Default:
+                          #   10 with --lock-on-disconnect (and the blanking mode
+                          #   it needs); off otherwise. macOS on its own can keep
+                          #   a dead connection for a minute or more after the
+                          #   network went away, and lock-on-disconnect waits for
+                          #   it. An outage longer than this ends the session, and
+                          #   not every client reconnects by itself. In a blanking
+                          #   mode the Mac's screen then shows the desktop until
+                          #   the client reconnects or the lock starts; with
+                          #   --detach-primary on macOS 26 the server also
+                          #   restarts (#168). Without lock-on-disconnect the
+                          #   shield stays up through such an outage, which is why
+                          #   it is off there. 0 = macOS's own timing;
+                          #   at most 3600. Applies to TCP connections, not the
+                          #   relay socket's.
 --no-client-resolution    # Don't adopt the resolution the client requests at
                           #   connect (the auto-adopt default). Auto-adopt
                           #   applies on the mirror-primary path when no
@@ -76,10 +166,10 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   of the default aspect-preserving letterbox/pillarbox.
                           #   No effect with --width/--height or matching aspect.
 --max-client-size WxH     # Cap the resolution a client can request on the
-                          #   auto-adopt path (defense-in-depth resource bound;
-                          #   e.g. 2560x1440 — without it a client can request up
-                          #   to the protocol max 8192x8192 ≈ 256 MB of BGRA per
-                          #   frame). Requests above the cap are clamped
+                          #   auto-adopt path (e.g. 2560x1440). Default
+                          #   4096x2304: a larger H.264 frame is above level
+                          #   5.2, or wider/taller than mstsc shows (4096).
+                          #   Requests above the cap are clamped
                           #   per-dimension. Each dimension must be in [200,
                           #   8192]. No effect off the auto-adopt path. Config:
                           #   MAX_CLIENT_SIZE. Mirrors upstream IronRDP #1404.
@@ -138,11 +228,28 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   them despite keep-physical-main. See the shield
                           #   single-panel note in docs/known-quirks.md.
                           #   Config: PRIMARY_MODE=shield.
-                          #   Env: MACRDP_SHIELD_HELPER (path override),
-                          #   MACRDP_SHIELD_PORT (default 40244). macOS-only.
+                          #   Env: MACRDP_SHIELD_HELPER (path override, debug
+                          #   builds only; release builds use the bundled
+                          #   helper). macOS-only.
+--main-display-while-connected  # While a client is connected, the session's primary
+                          #   display is the Mac's main display: the Dock, the menu
+                          #   bar and new windows appear remotely, and the Mac's own
+                          #   screen stays on as a secondary display to the right.
+                          #   On the last disconnect the Mac's display is main again,
+                          #   and windows come back to it (as with
+                          #   --restore-windows-on-disconnect, which this implies:
+                          #   windows opened during the session are on the virtual
+                          #   display).
+                          #   Plain --virtual-display mode, multi-monitor included;
+                          #   refused with the headless modes and --make-primary,
+                          #   which already do this. While it's on, a lock started at
+                          #   the Mac draws on the virtual display, not the Mac's own
+                          #   screen. Config: MAIN_DISPLAY_WHILE_CONNECTED=1.
 --restore-windows-on-disconnect  # Make windows follow you between the local
                           #   built-in screen and the remote virtual display
-                          #   (opt-in; needs --detach-primary/--capture-primary).
+                          #   (opt-in; needs --virtual-display: works in plain
+                          #   mode, multi-monitor included, and in the
+                          #   detach/capture/shield modes).
                           #   By default the virtual display is process-lifetime,
                           #   so on disconnect its windows stay stranded on the
                           #   (now off-screen) virtual display — invisible on a
@@ -222,14 +329,37 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   keycode events into a secure field and a private
                           #   lock-state check. See the auto-unlock note in
                           #   known-quirks.md. macOS-only.
---enable-h264             # stream H.264 over EGFX (AVC420) instead of legacy bitmaps
+--no-h264                 # legacy bitmaps only; by default the display is H.264 over
+                          #   EGFX (AVC420). Config key: ENABLE_H264=0. (--enable-h264
+                          #   is still accepted and does nothing.)
+--h264-max-unacked-frames N # cap how many shipped frames may be awaiting the
+                          #   client's FrameAcknowledge on the TCP path; past it,
+                          #   captures drop (10 fps trickle) until the client
+                          #   catches up. Bounds lag when the client decodes at
+                          #   about the rate we send (otherwise every burst
+                          #   leaves a backlog that drains for seconds). 0 = off
+                          #   (default). Try 3-4. The --flush-frames
+                          #   re-sends are exempt, so the last change still shows.
+                          #   Config: H264_MAX_UNACKED_FRAMES.
 --bitrate N               # H.264 bitrate ceiling in Mbps (default 6; only with
-                          #   --enable-h264). With --adaptive-bitrate it's the
+                          #   H.264). With --adaptive-bitrate it's the
                           #   ceiling the encoder backs off from under congestion;
                           #   otherwise a fixed target. Config key: BITRATE.
---keyframe-interval SECS  # periodic IDR safety net (default 2; only with --enable-h264)
+--keyframe-interval SECS  # periodic IDR safety net (default 2; only with H.264)
 --flush-frames N          # trailing skip-P-frames re-sent after each change to drain
-                          #   mstsc's presentation buffer (default 4; 0 disables; --enable-h264)
+                          #   mstsc's presentation buffer (default 4; 0 disables; H.264)
+--capture-nv12            # EXPERIMENTAL (H.264 only): ScreenCaptureKit delivers
+                          #   full-range BT.709 NV12 (GPU-converted) and VideoToolbox
+                          #   encodes those buffers directly — no per-frame CPU colour
+                          #   conversion or copy (14.3 → 3.3 ms CPU/frame at 3456x2168).
+                          #   Frames sent as legacy bitmaps are converted back to BGRA.
+                          #   Config key: CAPTURE_NV12.
+--no-lossless-text        # Do not send text losslessly (default ON, H.264
+                          #   only): each H.264 frame updates only the changed 32-px
+                          #   tiles, and 200 ms after the screen stops changing, the
+                          #   changed tiles with few colors (text, UI) go again as
+                          #   ClearCodec (lossless). Single-monitor sessions; not with
+                          #   --capture-nv12. Config key: LOSSLESS_TEXT=0.
 --enable-aac              # Compress RDPSND audio as AAC-LC (WAVE_FORMAT_AAC_MS)
                           #   instead of raw PCM; ~11x less bandwidth. PCM fallback is
                           #   automatic for clients without AAC decode. Adds ~40-50 ms
@@ -321,7 +451,7 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   (logged) — mstsc offers it.
                           #   REQUIRES the driver installed once in
                           #   /Library/Audio/Plug-Ins/HAL (admin prompt + coreaudiod
-                          #   restart): the controller's Settings → Redirection →
+                          #   restart): the controller's Settings → Media →
                           #   Microphone, or Contents/Resources/install-audio-plugin.sh.
                           #   Without it macrdp negotiates + receives but has no
                           #   device to feed. Other local accounts can read a live
@@ -339,7 +469,7 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   ways. A Windows->Mac copy then fetches the formatted
                           #   version too — extra traffic per copy on a thin link.
                           #   Config key: RICH_CLIPBOARD=0.
---enable-udp-multitransport # EXPERIMENTAL, opt-in (default OFF; feature-gated by
+--enable-udp-multitransport # Opt-in (default OFF; feature-gated by
                           #   the `multitransport` cargo feature). Offers RDP UDP
                           #   multitransport (MS-RDPEMT over reliable RDPEUDP) and
                           #   binds a UDP listener on the same address/port as TCP.
@@ -362,9 +492,15 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   was always on TCP). Promoted 2026-06-28 from the
                           #   MACRDP_UDP_MIGRATE_EGFX env var (still works as a
                           #   fallback). macOS-built; protocol layer cross-platform.
+                          #   With --enable-lossy-audio too, the client is offered a
+                          #   second (reliable) tunnel for the video, next to the
+                          #   lossy one for audio, and one Soft-Sync moves both; if
+                          #   it isn't bound within 5 s, audio moves alone and the
+                          #   video stays on TCP. MACRDP_UDP_SECOND_TUNNEL=0 (env)
+                          #   turns the second tunnel off.
 --adaptive-bitrate        # Opt-in (default OFF; ADAPTIVE_BITRATE=1 in config.env).
                           #   Congestion-responsive H.264 rate control on BOTH the UDP
-                          #   tunnel AND the TCP path (only with --enable-h264): an
+                          #   tunnel AND the TCP path (only with H.264): an
                           #   AIMD controller reads the STANDING QUEUE DELAY — each
                           #   frame's ship→ack round trip minus the windowed-minimum
                           #   RTT, EWMA-smoothed — plus reliable-tunnel retransmits,
@@ -398,20 +534,32 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   pipe; the controller climbs back within seconds if the
                           #   link has headroom (long-but-fat links still reach full
                           #   quality). Fast/unknown links start at the ceiling.
+                          #   The same threshold marks a fast link for the start-up
+                          #   rule (2026-11-30): until the controller has enough
+                          #   samples for a trend, a fast link backs off only above
+                          #   the 400 ms ceiling, so the start-up keyframe burst
+                          #   isn't read as congestion; slower or unmeasured links
+                          #   keep the level rule (back off above 100 ms).
                           #   Tunables: MACRDP_UDP_ADAPTIVE_{FLOOR_BPS,INCREASE_BPS,
                           #   DECREASE,INTERVAL_MS,RETX_TOLERANCE},
                           #   MACRDP_ADAPTIVE_QUEUE_HIGH_MS (congestion threshold,
                           #   default 100 ms of standing queue; replaces the removed
                           #   MACRDP_{UDP,TCP}_ADAPTIVE_LAG_THRESHOLD),
+                          #   MACRDP_ADAPTIVE_QUEUE_RISE_MS (default 20: the delay
+                          #   only counts as congestion while it's GROWING by more
+                          #   than this between ~0.9 s windows; a flat standing delay,
+                          #   e.g. mstsc's ~120 ms video decode depth, doesn't),
+                          #   MACRDP_ADAPTIVE_QUEUE_CEILING_MS (default 400: above
+                          #   this it's congestion whatever the trend),
                           #   MACRDP_ADAPTIVE_EWMA_ALPHA, MACRDP_ADAPTIVE_FLOOR_FPS.
                           #   The RETX_TOLERANCE (default 2) is the per-interval
                           #   reliable-retransmit count tolerated before treating loss
                           #   as congestion — keeps sporadic wireless (WiFi)
                           #   retransmits from ratcheting the bitrate down (0 = any
                           #   retransmit counts, the old behaviour). macOS-only.
---enable-lossy-audio      # EXPERIMENTAL, opt-in (default OFF; ENABLE_LOSSY_AUDIO=1
+--enable-lossy-audio      # Opt-in (default OFF; ENABLE_LOSSY_AUDIO=1
                           #   in config.env). Implies --enable-udp-multitransport;
-                          #   needs --enable-aac + --enable-h264. Stream RDPSND audio
+                          #   needs --enable-aac + H.264. Stream RDPSND audio
                           #   over a LOSSY UDP/DTLS tunnel instead of TCP — the loss-
                           #   resilient audio path. AAC Wave2 data rides a lossy
                           #   RDPEUDP flow (deliver-on-arrival, no retransmit) and
@@ -442,7 +590,19 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   client. Plain TCP (both flags off) remains the
                           #   zero-risk config for overlay-only setups.
                           #   macOS-only.
---cert-dir PATH           # default ~/Library/Application Support/macrdp
+--cert-dir PATH           # default ~/Library/Application Support/macrdp. Holds
+                          #   the self-signed cert.pem/key.pem macrdp generates on
+                          #   first run: named for this Mac (its host name, with and
+                          #   without .local, plus localhost and the addresses it
+                          #   had then), valid 10 years, and replaced on the next
+                          #   start once expired. Self-signed, it only encrypts:
+                          #   it can't prove the server is this Mac, so a client
+                          #   asks you to trust it once. Compare the fingerprint
+                          #   the client shows with `openssl x509 -in cert.pem
+                          #   -noout -fingerprint -sha256`, or use --cert. Certs
+                          #   generated before v0.12.0 name only localhost and
+                          #   last until 4096; delete both files and restart to get
+                          #   a new one (clients then ask to trust it again).
 --cert PATH               # Operator-supplied TLS certificate (PEM; leaf first,
                           #   then any intermediate chain). Serve a real CA / ACME
                           #   / Let's Encrypt cert instead of the self-signed
@@ -475,58 +635,75 @@ MACRDP_MODS_RESYNC_IDLE_MS=10000  # env-only: after this many ms with no input,
                           #   naming a file. AUDIT_LOG=1 (default) still gates
                           #   whether the events emit at all. Config key: AUDIT_FILE.
                           #   Schema + collector configs: docs/siem-forwarding.md.
---stats-endpoint          # Expose a loopback (127.0.0.1) READ-ONLY live-telemetry
+--stats-endpoint          # Expose a READ-ONLY live-telemetry
                           #   endpoint that the menu-bar controller's Status pane
                           #   reads: current H.264 bitrate + ceiling, link RTT,
                           #   standing queue, fps, frames sent, session size. Writes
                           #   one JSON line per connect then closes — NO disk writes;
                           #   the snapshot is in-memory, updated in the encode path.
                           #   Default OFF; the runtime path is a byte-identical no-op
-                          #   when off. Loopback-only, carries no client IP/hostname.
-                          #   Port MACRDP_STATS_PORT (default 40245). Config keys:
-                          #   STATS_ENDPOINT, STATS_PORT. macOS-built; cross-platform.
---trust-proxy-header      # For a LOCAL sidecar that relays clients from an overlay
-                          #   network (the tailnet sidecar, --tailnet). Every loopback
-                          #   (127.0.0.1 / ::1) connection must start with a PROXY
-                          #   protocol v2 header (PROXY command, TCP over IPv4/IPv6);
-                          #   its source address replaces loopback for the auth
-                          #   guard's rate-limit/lockout and the audit log (relayed
-                          #   clients would otherwise inherit the loopback
-                          #   exemption), an optional custom TLV 0xE0 (u32 BE ms)
-                          #   replaces the ~0 ms kernel RTT for blank-recovery /
-                          #   adaptive-bitrate, and relayed connections get no UDP
-                          #   multitransport offer. A loopback connection without a
-                          #   valid header within 500 ms is DROPPED (fail closed).
-                          #   Non-loopback connections are unaffected. Default OFF;
-                          #   byte-identical accept path when off. No config key of
-                          #   its own (TAILNET=1 implies it; else EXTRA_FLAGS).
-                          #   Vendored divergence (26).
+                          #   when off. Carries no client IP/hostname. A Unix socket,
+                          #   ~/Library/Application Support/macrdp/stats.sock, mode
+                          #   0600, answering this user only. Config key:
+                          #   STATS_ENDPOINT. macOS-built; cross-platform.
+--relay-socket            # Also accept connections from a relay on this Mac (a
+                          #   tunnel or reverse proxy) through a private Unix socket,
+                          #   ~/Library/Application Support/macrdp/relay.sock (mode
+                          #   0600, this user only). Each connection must start with a
+                          #   PROXY protocol v2 header naming the client; macrdp then
+                          #   counts that address for the login lockout, the rate
+                          #   limit and the audit log. TLS and NLA still run end to end
+                          #   with the client. The TCP listener never reads a PROXY
+                          #   header. Default OFF; with it off, startup is unchanged.
+                          #   Config key: RELAY_SOCKET. Refused logons through the
+                          #   relay are also capped across all addresses, since the
+                          #   relay names them: MACRDP_RELAY_MAX_FAILURES (default 20,
+                          #   0 = no cap) within MACRDP_RELAY_FAILURE_WINDOW_SECS
+                          #   (default 3600), after which new relayed connections are
+                          #   closed until the oldest refusal is that old. Direct
+                          #   connections and open sessions are unaffected. Config
+                          #   keys: RELAY_MAX_FAILURES, RELAY_FAILURE_WINDOW_SECS.
+                          #   Setup and an HAProxy example: docs/relay-socket.md.
 --tailnet                 # Join a tailnet (Tailscale or Headscale) through the
                           #   bundled macrdp-tailnet sidecar (Go/tsnet, built from
                           #   tsproxy/, Contents/Resources/macrdp-tailnet): clients
                           #   reach this Mac through NAT on the sidecar's own tailnet
                           #   IP, port 3389, with no system VPN / Tailscale app.
-                          #   Implies --trust-proxy-header. macrdp starts the sidecar,
+                          #   Implies --relay-socket. macrdp starts the sidecar,
                           #   restarts it with backoff (2 s doubling to 60 s), folds
                           #   its log into ours (target macrdp::tailnet, incl. the
                           #   first-run login URL), and the sidecar exits when macrdp
                           #   does. State + status.json (read by the menu bar, which
                           #   shows a sign-in button) live in
-                          #   ~/Library/Application Support/macrdp/tsnet. --bind must
-                          #   be loopback or a wildcard (it dials 127.0.0.1/::1 at the
-                          #   bind port); a missing helper is a startup error.
+                          #   ~/Library/Application Support/macrdp/tsnet. A missing
+                          #   helper is a startup error.
                           #   Override the helper with MACRDP_TAILNET_HELPER; TS_AUTHKEY
                           #   (env) logs in unattended. Config key: TAILNET. Default OFF.
 --tailnet-control-url URL # Coordination server for --tailnet (empty = Tailscale;
                           #   your Headscale URL to self-host). Config key:
                           #   TAILNET_CONTROL_URL.
+--no-network-autodetect   # Don't report network characteristics to the client (on by
+                          #   default; NETWORK_AUTODETECT=0 in config.env). By default
+                          #   macrdp uses IronRDP's AutoDetectManager (MS-RDPBCGR 2.2.14
+                          #   auto-detect): a 256 KiB bandwidth burst and an RTT probe
+                          #   while the client logs in, then an RTT probe each second,
+                          #   bandwidth measurements over ordinary traffic, and a
+                          #   Network Characteristics Result at most once a second,
+                          #   e.g. for the Windows connection-quality dialog. Without
+                          #   them mstsc and Windows App can warn "Your network might
+                          #   be slow" on a fast LAN. Only clients that open the MCS
+                          #   message channel take part (mstsc and Windows App do).
+                          #   The old opt-in flag --network-autodetect is still
+                          #   accepted and does nothing. Idea from #235.
 ```
 
 Auth hardening (env-only, **on by default**). macrdp rate-limits and briefly
 (escalating) locks out source IPs that hammer the port with connection attempts,
 in front of the existing NLA/CredSSP gate, and writes a per-connection audit line.
-**Loopback (`127.0.0.1`/`::1`) is always exempt** — these only bite when `--bind`
-exposes the server to other hosts, and you can't lock yourself out locally. The
+**Loopback (`127.0.0.1`/`::1`) is exempt while macrdp listens only on loopback** (the
+default `--bind`) **and `--relay-socket` is off**, so you can't lock yourself out locally.
+Bound to another address, or with the relay socket on, a loopback address may stand for
+a remote client (a local tunnel, or a relay naming 127.0.0.1), so it counts like any other. The
 defaults are conservative; tune or disable via env (settable through `config.env`
 — see the matching keys there — or the LaunchAgent plist `EnvironmentVariables`):
 ```
@@ -534,11 +711,24 @@ MACRDP_CONN_GUARD=1               # master switch (0/off = disable rate-limit + 
 MACRDP_AUDIT_LOG=1                # connection audit log (independent of the guard)
 MACRDP_GUARD_RL_MAX=10            # max attempts per window per IP (0 = no rate-limit)
 MACRDP_GUARD_RL_WINDOW_SECS=60    # rate-limit sliding window
-MACRDP_GUARD_FAIL_THRESHOLD=5     # consecutive failures before lockout (0 = no lockout)
-MACRDP_GUARD_FAILFAST_SECS=3      # only errored connections that fail within this window (pre-handshake) count toward lockout
+MACRDP_GUARD_FAIL_THRESHOLD=5     # consecutive refused logons before lockout (0 = no lockout)
+MACRDP_GUARD_FAILFAST_SECS=3      # audit label only: an unauthenticated connection that errored this fast is logged as a failure
 MACRDP_GUARD_COOLDOWN_BASE_SECS=30  # first lockout length (doubles per extra failure)
 MACRDP_GUARD_COOLDOWN_MAX_SECS=900  # lockout escalation cap (15 min)
+MACRDP_GUARD_MAX_PENDING=3        # connections per address waiting for a login verdict at once (0 = no cap)
+MACRDP_GUARD_EXEMPT_LOOPBACK=     # loopback bypasses the guard; default: only when BIND is loopback and --relay-socket is off
 ```
+A connection that authenticates gives its rate-limit attempt back when it ends, so
+only connections that never authenticate count toward `GUARD_RL_MAX`: a user who
+reconnects often (a flaky link, switching devices) isn't limited, while password
+guessing and port scans are. A refused connection is closed as soon as it's
+accepted, which a client reports as the connection being reset. The limits are
+per source address (per /64 for IPv6, since a host can use any address in its
+/64), so clients behind one NAT share them. An address may also have at most
+`GUARD_MAX_PENDING` connections waiting for a login verdict at once, so a few
+stalled handshakes can't fill the server's eight takeover slots. Loopback
+connections bypass the guard only when `BIND` is a loopback address: bound to
+anything else, a local tunnel could make remote guesses look local.
 The lockout **escalates and auto-expires** — duration `COOLDOWN_BASE << (failures −
 threshold)`, capped at `COOLDOWN_MAX`. With the defaults it triggers at the 5th
 consecutive failure and doubles from 30 s as the IP keeps failing past each cooldown:
@@ -555,14 +745,16 @@ consecutive failure and doubles from 30 s as the IP keeps failing past each cool
 There is **no manual unlock** — each cooldown auto-expires, then the next attempt is
 allowed through. Escalation requires *actually failing again after* each cooldown
 clears (while locked out, attempts are rejected pre-handshake and don't count as new
-failures), and **a clean session — or any connection that got past the handshake —
-resets the IP to 0**. The lockout is **heuristic**: only a connection that errored
-*and* failed within the fail-fast window (`MACRDP_GUARD_FAILFAST_SECS`, ~3s — i.e.
-never authenticated, the brute-force signature) counts as a failure. A client that
-connected for several seconds and *then* errored (e.g. mstsc's reconnect-blank or a
-flaky link) is treated as legitimate and does **not** accrue toward a lockout — so a
-reconnecting real client is never locked out, and a single benign disconnect (mstsc's
-first-connect cert-prompt "Broken pipe") never does either. Audit lines are tagged
+failures). **A failure is a refused NLA (CredSSP) logon**, including one made while
+another session is live (a takeover attempt), and **only an accepted logon resets the
+IP to 0**. How an unauthenticated connection ends (cleanly, slowly, or before the logon
+exchange) neither counts nor resets, so it can't be used to clear the count between
+guesses; such connections still count toward the rate limit. A client that drops in
+the middle of the logon exchange (possibly mstsc's first-connect certificate prompt)
+counts as one refusal, which the next accepted logon clears. A client that
+authenticated and *then* errored (mstsc's reconnect-blank, a flaky link) never counts.
+`MACRDP_GUARD_FAILFAST_SECS` now only decides how an unauthenticated disconnect is
+labelled in the audit log. Audit lines are tagged
 `macrdp::audit`: `grep 'macrdp::audit' ~/Library/Logs/macrdp.log` shows
 `event="accept|reject|disconnect"` with the source IP and (for rejects) the reason
 and retry-after.
@@ -587,12 +779,40 @@ MACRDP_HEALTHCHECK_FAILURES=2        # consecutive misses before the process exi
 The mechanism: a dedicated OS thread (not a tokio task, so it keeps ticking even
 when the runtime it watches is wedged) submits a trivial probe onto the runtime
 each interval and waits `TIMEOUT_SECS` for it to run; a deadlocked runtime never
-runs it. A bounce logs `health-check watchdog: tokio runtime wedged …` before
-exiting.
+runs it. That probe only covers the worker threads: the RDP server itself (accept
+loop, client loops, input handler, capture) runs on the **main thread**, so a call
+there that never returns stopped every session while the probe kept passing (the
+likely cause of a two-hour freeze on 2026-12-16; no stack sample was taken then).
+A heartbeat beside the server future now stamps the time every second, and a stamp
+older than `TIMEOUT_SECS` (at least 30 s) counts as a miss too (`the RDP server
+thread hasn't run for this long`). It shows the thread is running, not that the
+server makes progress: a server waiting forever on something that never comes isn't
+caught. Long but legitimate work on that thread counts too: with several displays
+whose re-mode helpers each run into their 15 s limit, a reconnect can trip it. Before exiting, the watchdog
+saves a 3-second stack sample to `~/Library/Logs/macrdp-stall-<unix time>.txt`
+(the newest 5 are kept), which shows the call that was stuck. A bounce logs
+`health-check watchdog: wedged across consecutive checks …` before exiting.
+
+Startup password failures (#266). The server reads and checks the account
+password before any other setup (sleep blocker, virtual display, helpers). If
+there is no usable password, or the check rejects it, a **headless** server
+(launchd) does not exit, since `KeepAlive` would restart it about every 10 s and
+each restart would be another failed login against the Mac account. Instead it
+logs `cannot start: no valid password for this Mac account …` once, writes
+`auth-status` next to `config.env` (line 1 `no-password` or `wrong-password`,
+line 2 the account), and waits. Every 30 s it re-reads the Keychain or password
+file without an account check, and checks again only when the stored password
+has changed, so a Keychain that unlocks later or an entry fixed in Keychain
+Access recovers on its own (log: `the stored password changed — checking it
+again`). The menu-bar controller shows "waiting for a valid password" with
+**Re-enter Password…**, which checks the new password before saving it and
+restarts the server. An **interactive** run (stdout a TTY)
+exits with the error as before. Override with
+`MACRDP_PARK_ON_AUTH_FAILURE=1` (always wait) or `0` (always exit).
 
 Blank recovery + auto-reconnect (env-tunable, **settable through `config.env`**
 — the matching keys are the same names minus the `MACRDP_` prefix, e.g.
-`BLANK_RECOVERY=0`; on by default with `--enable-h264`).
+`BLANK_RECOVERY=0`; on by default with H.264).
 The mstsc reconnect-blank auto-heal now **reactivates the RDP core in place** —
 on a detected blank the server sends a bare Deactivation–Reactivation (Server
 Deactivate All → new Demand Active) that preserves the EGFX channel/surface, and
@@ -607,19 +827,23 @@ MACRDP_BLANK_RECOVERY=1                # 0 disables the detector entirely
 MACRDP_BLANK_RECOVERY_REACTIVATE=1     # 1 = reactivate-in-place (heals mstsc); 0 = fall back to drop
 MACRDP_BLANK_RECOVERY_MAX_RTT_MS=80    # withhold recovery at/above this link RTT (0 = no gate)
 MACRDP_BLANK_RECOVERY_MIN_QOE=24       # all-zero QoE reports for the count path (~3 s of active decode) — never/barely-presented sessions only; an ESTABLISHED session uses ESTABLISHED_MIN_QOE instead
-MACRDP_BLANK_RECOVERY_MIN_RENDER_REPORTS=3  # CONSECUTIVE nonzero decode+render reports that count as "presenting" and disarm the detector (a shorter blip doesn't, and a lapse back to zero re-arms it)
+MACRDP_BLANK_RECOVERY_MIN_RENDER_REPORTS=3  # CONSECUTIVE nonzero decode+render reports that count as "presenting" and disarm the detector (a shorter blip doesn't, and a lapse back to zero re-arms it); for a client whose newest EGFX version is V10.6 or older (mstsc), this many nonzero reports IN TOTAL before any recovery attempt latch the detector off for the connection (Windows 10 mstsc mixes zero reports into healthy ones); other clients need them in a row
 MACRDP_BLANK_RECOVERY_ESTABLISHED_REPORTS=40  # nonzero reports (~5 s) that mark a session ESTABLISHED/healthy; above this a relapse needs the long window below, not the aggressive MIN_QOE
 MACRDP_BLANK_RECOVERY_ESTABLISHED_MIN_QOE=160  # all-zero reports (~20 s at the active cadence) required to recover an ESTABLISHED session — tolerates the brief zero-EDR windows a healthy client produces (a shorter window dropped a working 12-min session)
 MACRDP_BLANK_RECOVERY_ESTABLISHED_MAX_WAIT_MS=30000  # wall-clock companion to the above: an established session is also declared blank once NOTHING nonzero has arrived for this long (with the report floor below) — bounds recovery on a STATIC blank, where QoE trickles at ~0.3/s and the 160-report count alone would take ~9 min
 MACRDP_BLANK_RECOVERY_ESTABLISHED_WALL_REPORTS=16  # consecutive zeros the wall-clock branch needs — proves the client is still decoding, so an IDLE session (no frames, no QoE at all) never trips it
-MACRDP_BLANK_RECOVERY_MAX_WAIT_MS=4000 # wall-clock fast-path: fire after this on a static blank (never-established sessions only)
-MACRDP_BLANK_RECOVERY_MIN_WALL_REPORTS=1  # min all-zero reports the fast-path needs (rules out QoE-less clients)
-MACRDP_BLANK_RECOVERY_HEAL_CONFIRM_MS=8000  # post-attempt heal-confirmation deadline (0 disables): once a recovery attempt has run, the session must show a SUSTAINED nonzero-EDR run within this long or the next attempt (the fallback drop) fires — on cumulative-zero / total-silence evidence that interleaved phantom nonzero reports can't reset (Windows App for macOS starved the consecutive-zero paths for 12+ s live, 2026-07-23)
+MACRDP_BLANK_RECOVERY_MAX_WAIT_MS=4000 # wall-clock fast-path: fire after this on a static blank (never-established sessions, and only before the first recovery attempt)
+MACRDP_BLANK_RECOVERY_MIN_WALL_REPORTS=1  # min all-zero reports the fast-path needs (rules out QoE-less clients); for mstsc (EGFX V10.6 or older), a connection that has reported any nonzero time also needs 16 zeros in a row and 6 s (RTT-scaled) since its last nonzero report
+MACRDP_BLANK_RECOVERY_HEAL_CONFIRM_MS=8000  # post-attempt heal-confirmation deadline (0 disables): once a recovery attempt has run, the session must show a SUSTAINED nonzero-EDR run within this long or the next attempt (the fallback drop) fires — on total-silence evidence (Windows App for macOS starved the consecutive-zero paths for 12+ s live, 2026-07-23); the interleaved-phantom case is the zero burst below
+MACRDP_BLANK_RECOVERY_POST_ATTEMPT_ZEROS=3  # after a recovery attempt, escalate (the fallback drop) when this many zero-EDR reports arrive within the window below — a density rule, so a healed session's lone clock-tick zero (~1/min on a static desktop) never drops it; and only while zeros are at least half of the reports since the attempt; not applied once the session is ESTABLISHED (see ESTABLISHED_REPORTS), which uses the slower established-tier checks (1..=32)
+MACRDP_BLANK_RECOVERY_POST_ATTEMPT_WINDOW_MS=10000  # the window for the above (0 disables the zero-burst arm)
 MACRDP_BLANK_RECOVERY_ARM_MS=3000      # skip the connect-time churn window
 MACRDP_BLANK_RECOVERY_RETRY_MS=4000    # spacing between attempts
 MACRDP_BLANK_RECOVERY_MAX_ATTEMPTS=1   # forced to >=2 when REACTIVATE=1 so the fallback drop can fire
 MACRDP_BLANK_RECOVERY_MAX_CONSECUTIVE_DROPS=3  # reconnect-storm guard (0 = uncapped; only the drop fallback counts)
 MACRDP_AUTO_RECONNECT=1                # 0 = don't provision the auto-reconnect cookie (only the drop fallback needs it)
+MACRDP_EGFX_LEGACY_HOLD_MS=3000        # hold legacy bitmap updates on a new connection until EGFX is ready, at most this long (0 = off); Windows 10 mstsc freezes on a legacy picture sent just before EGFX
+MACRDP_VT_REALTIME=1                   # 0 = VideoToolbox real-time mode off: on a quiet Mac a third to half less encode latency (M5, 3024x1898 typing p50 18 -> 12 ms), but up to 4x the latency and 7x the dropped frames with every core busy; measure with `cargo test --bin macrdp vt_realtime_ab -- --ignored --nocapture`
 ```
 
 Testing against the server:
@@ -642,3 +866,30 @@ and point Wireshark at that file (Preferences → Protocols → TLS → "(Pre)-M
 filename"). Covers the TCP RDP connection and the reliable-UDP multitransport flow (rustls);
 the lossy flow's DTLS is not covered. macrdp warns loudly at startup while the var is set —
 session keys on disk break the capture's confidentiality, so use it only for protocol debugging.
+
+Deploying a change to the installed bundle (the LaunchAgent runs
+`/Applications/macrdp.app`, never `target/release`):
+```bash
+# Don't reinstall over a live session; a restart drops it.
+# An `accept` with no later `disconnect` means a client is connected.
+grep -E 'event="(accept|disconnect)"' ~/Library/Logs/macrdp.log | tail -5
+
+# Rebuild + install in one step. With the macrdp-dev cert, TCC grants survive.
+packaging/make-app.sh
+
+# Confirm the INSTALLED binary contains the change (pick a log string the change adds).
+strings /Applications/macrdp.app/Contents/MacOS/macrdp | grep -c '<new log string>'
+
+launchctl kickstart -k gui/$(id -u)/com.clintcan.macrdp
+tail -f ~/Library/Logs/macrdp.log   # watch the new behaviour actually fire
+```
+To compare the installed binary with a build, use the staged signed copy at
+`target/macrdp.app/Contents/MacOS/macrdp`. The installed binary is signed and
+`target/release/macrdp` isn't, so their hashes never match.
+
+To see what a `config.env` actually resolves to, add a throwaway `#[cfg(test)]` test
+that calls `args_from_config(&path)` and prints the fields. One `cargo test` run
+settles it, which is faster than reading logs. `EXTRA_FLAGS` is appended after every
+dedicated key: an on/off flag there silently overrides its key, a duplicated valued flag
+takes the `EXTRA_FLAGS` value (before 0.19.3 it stopped startup), and `BITRATE` and
+`CURSOR_SCALE` always win (see packaging/README.md).

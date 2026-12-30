@@ -9,12 +9,21 @@
 // It must be a separate process because AppKit UI needs the main thread + a pumped
 // runloop, and macrdp's main thread is owned by tokio with no AppKit runloop.
 //
-// IPC: listens on 127.0.0.1:$MACRDP_HUD_PORT (default 40243). macrdp connects and
+// IPC: stdin is one end of a Unix socket pair macrdp created when it spawned us;
+// nothing listens on a port, so no other process can reach this helper. macrdp
 // pushes framed commands (opcode u8, big-endian lengths):
-//   SHOW(1):    [display_id:u32][cursor:u16][count:u16] then count×([pid:i32][name_len:u16][name_utf8])
+//   SHOW(1):    [display_id:u32][seq:u32][cursor:u16][count:u16] then count×([pid:i32][name_len:u16][name_utf8])
 //   ADVANCE(2): [cursor:u16]
 //   HIDE(3):    (no payload)
 // Best-effort: macrdp fire-and-forgets; if we're down the switch still works.
+//
+// After each SHOW we write one LAYOUT(0x81) back on the same socket, so macrdp
+// can hit-test the pointer against the icons (hover selects, click switches):
+//   LAYOUT(0x81): [seq:u32][panel x,y,w,h: f32×4][count:u16] then count×([pid:i32][x,y,w,h: f32×4])
+// `seq` echoes the SHOW's, so macrdp only uses the answer to the SHOW on screen.
+// Rects are global CoreGraphics points (top-left origin), the space macrdp posts
+// mouse events in. The panel itself keeps ignoring mouse events: macrdp swallows
+// clicks on it, so it never takes focus.
 //
 // SPIKE NOTE: this first cut renders a name row (no app icons yet) to validate the
 // real-window-capture approach end-to-end. Icons land once the spike gate passes.
@@ -22,13 +31,6 @@
 import AppKit
 import Darwin
 import UniformTypeIdentifiers
-
-let HUD_PORT: UInt16 = {
-    if let s = ProcessInfo.processInfo.environment["MACRDP_HUD_PORT"], let p = UInt16(s) {
-        return p
-    }
-    return 40243
-}()
 
 // Parent (macrdp) pid to watch; if set and the parent dies, we exit so no stray
 // helper lingers. macrdp passes MACRDP_HUD_PARENT.
@@ -40,7 +42,7 @@ struct AppEntry {
 }
 
 enum HudCommand {
-    case show(displayID: CGDirectDisplayID, cursor: Int, apps: [AppEntry])
+    case show(displayID: CGDirectDisplayID, seq: UInt32, cursor: Int, apps: [AppEntry])
     case advance(cursor: Int)
     case hide
 }
@@ -70,6 +72,12 @@ final class HudView: NSView {
 
     var cell: CGFloat { iconEdge + Self.cellPad * 2 }
 
+    /// Cell `i`'s rect in view coordinates (bottom-left origin), as `draw` lays it out.
+    func cellRect(_ i: Int) -> NSRect {
+        let cx = Self.outer + CGFloat(i) * (cell + Self.gap)
+        return NSRect(x: cx, y: Self.outer + Self.nameH, width: cell, height: cell)
+    }
+
     func size(for count: Int) -> NSSize {
         let n = max(count, 1)
         let w = Self.outer * 2 + CGFloat(n) * cell + CGFloat(n - 1) * Self.gap
@@ -91,10 +99,8 @@ final class HudView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let n = items.count
         guard n > 0 else { return }
-        let rowY = Self.outer + Self.nameH // icons sit above the name strip
         for (i, item) in items.enumerated() {
-            let cx = Self.outer + CGFloat(i) * (cell + Self.gap)
-            let cellRect = NSRect(x: cx, y: rowY, width: cell, height: cell)
+            let cellRect = self.cellRect(i) // icons sit above the name strip
             if i == cursor {
                 // Dark rounded tile BEHIND the icon: it fills the icon's own
                 // transparent margin (so there's no light gap around the icon) and
@@ -150,6 +156,9 @@ final class HudPanel: NSPanel {
 // MARK: - Controller
 
 final class HudController {
+    /// Called on the main thread with each SHOW's layout, for the IPC server to
+    /// send back to macrdp.
+    var onLayout: ((Data) -> Void)?
     private var panel: HudPanel?
     private let view = HudView()
     // Cache resolved icons per pid. NSRunningApplication.icon is flaky on repeated
@@ -174,8 +183,8 @@ final class HudController {
 
     func apply(_ cmd: HudCommand) {
         switch cmd {
-        case let .show(displayID, cursor, apps):
-            show(displayID: displayID, cursor: cursor, apps: apps)
+        case let .show(displayID, seq, cursor, apps):
+            show(displayID: displayID, seq: seq, cursor: cursor, apps: apps)
         case let .advance(cursor):
             view.cursor = cursor
             view.needsDisplay = true
@@ -242,7 +251,7 @@ final class HudController {
         }
     }
 
-    private func show(displayID: CGDirectDisplayID, cursor: Int, apps: [AppEntry]) {
+    private func show(displayID: CGDirectDisplayID, seq: UInt32, cursor: Int, apps: [AppEntry]) {
         let p = ensurePanel()
         // Resolve each app's icon (main thread) via the cache → bundle on disk.
         let items = apps.map { HudItem(name: $0.name, icon: icon(forPid: $0.pid)) }
@@ -264,10 +273,35 @@ final class HudController {
         // orderFrontRegardless, never makeKey — must not steal focus from the
         // app macrdp just AX-activated.
         p.orderFrontRegardless()
+        onLayout?(layoutMessage(seq: seq, panel: p, apps: apps))
+    }
+
+    /// LAYOUT(0x81) for the panel as placed: every rect converted from Cocoa
+    /// global coordinates (bottom-left origin, primary screen at 0,0) to
+    /// CoreGraphics global coordinates (top-left origin).
+    private func layoutMessage(seq: UInt32, panel p: HudPanel, apps: [AppEntry]) -> Data {
+        let primaryH = NSScreen.screens.first?.frame.height ?? 0
+        func cg(_ r: NSRect) -> NSRect {
+            NSRect(x: r.minX, y: primaryH - r.maxY, width: r.width, height: r.height)
+        }
+        var d = Data([0x81])
+        withUnsafeBytes(of: seq.bigEndian) { d.append(contentsOf: $0) }
+        func f32(_ v: CGFloat) { withUnsafeBytes(of: Float32(v).bitPattern.bigEndian) { d.append(contentsOf: $0) } }
+        func rect(_ r: NSRect) { f32(r.minX); f32(r.minY); f32(r.width); f32(r.height) }
+        let frame = p.frame
+        rect(cg(frame))
+        let count = UInt16(min(apps.count, Int(UInt16.max)))
+        withUnsafeBytes(of: count.bigEndian) { d.append(contentsOf: $0) }
+        for (i, a) in apps.prefix(Int(count)).enumerated() {
+            withUnsafeBytes(of: a.pid.bigEndian) { d.append(contentsOf: $0) }
+            let local = view.cellRect(i)
+            rect(cg(local.offsetBy(dx: frame.minX, dy: frame.minY)))
+        }
+        return d
     }
 }
 
-// MARK: - Loopback IPC server (BSD sockets on a background thread)
+// MARK: - IPC server (macrdp's socket on stdin, on a background thread)
 
 final class IpcServer {
     private let onCommand: (HudCommand) -> Void
@@ -280,35 +314,13 @@ final class IpcServer {
         Thread.detachNewThread { [weak self] in self?.run() }
     }
 
+    /// Serve macrdp's commands from stdin until it closes (macrdp exited, or
+    /// dropped the stream after a failed write), then exit: no one else can
+    /// ever reach this helper.
     private func run() {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else { FileHandle.standardError.write("hud: socket() failed\n".data(using: .utf8)!); return }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = HUD_PORT.bigEndian
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
-        let bound = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        guard bound == 0 else {
-            FileHandle.standardError.write("hud: bind(\(HUD_PORT)) failed: \(String(cString: strerror(errno)))\n".data(using: .utf8)!)
-            close(fd)
-            return
-        }
-        guard listen(fd, 4) == 0 else { close(fd); return }
-        FileHandle.standardError.write("hud: listening on 127.0.0.1:\(HUD_PORT)\n".data(using: .utf8)!)
-
-        while true {
-            let conn = accept(fd, nil, nil)
-            if conn < 0 { continue }
-            serve(conn)
-            close(conn)
-        }
+        serve(STDIN_FILENO)
+        FileHandle.standardError.write("hud: macrdp closed the channel — exiting\n".data(using: .utf8)!)
+        exit(0)
     }
 
     private func readFull(_ fd: Int32, _ count: Int) -> Data? {
@@ -337,10 +349,11 @@ final class IpcServer {
             guard let op = readFull(fd, 1) else { return }
             switch op[op.startIndex] {
             case 1: // SHOW
-                guard let head = readFull(fd, 8) else { return }
+                guard let head = readFull(fd, 12) else { return }
                 let displayID = be32(head, 0)
-                let cursor = be16(head, 4)
-                let count = be16(head, 6)
+                let seq = be32(head, 4)
+                let cursor = be16(head, 8)
+                let count = be16(head, 10)
                 var apps: [AppEntry] = []
                 apps.reserveCapacity(count)
                 for _ in 0..<count {
@@ -356,14 +369,39 @@ final class IpcServer {
                     }
                     apps.append(AppEntry(pid: pid, name: name))
                 }
-                emit(.show(displayID: displayID, cursor: cursor, apps: apps))
+                emit(.show(displayID: displayID, seq: seq, cursor: cursor, apps: apps))
             case 2: // ADVANCE
                 guard let b = readFull(fd, 2) else { return }
                 emit(.advance(cursor: be16(b, 0)))
             case 3: // HIDE
                 emit(.hide)
             default:
-                return // unknown opcode → resync by dropping the connection
+                return // unknown opcode: the stream can't be resynced, so stop (and exit)
+            }
+        }
+    }
+
+    /// Send `data` to macrdp on the same socket, all or nothing. Called on the
+    /// main thread, so it mustn't block on a macrdp that isn't reading: if the
+    /// socket has no room the whole reply is dropped (macrdp only loses hover
+    /// and click for that SHOW; the `seq` keeps the next one usable). Once part
+    /// of a reply has gone out the rest must follow or the stream is corrupt,
+    /// so the remainder is sent blocking, bounded by a send timeout; if even
+    /// that fails, exit (macrdp sees end-of-file, as if the helper died).
+    func reply(_ data: Data) {
+        data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            let base = raw.baseAddress!
+            var off = send(STDIN_FILENO, base, raw.count, MSG_DONTWAIT)
+            if off <= 0 { return } // no room (or gone): nothing sent, nothing to undo
+            var tv = timeval(tv_sec: 0, tv_usec: 200_000)
+            setsockopt(STDIN_FILENO, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            while off < raw.count {
+                let n = send(STDIN_FILENO, base + off, raw.count - off, 0)
+                if n <= 0 {
+                    FileHandle.standardError.write("hud: couldn't finish a layout reply — exiting\n".data(using: .utf8)!)
+                    exit(0)
+                }
+                off += n
             }
         }
     }
@@ -390,6 +428,7 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory) // no Dock icon; safe runloop. (.prohibited is a post-spike option)
 let controller = HudController()
 let server = IpcServer { controller.apply($0) }
+controller.onLayout = { server.reply($0) }
 server.start()
 if let pp = PARENT_PID { watchParent(pp) }
 app.run()

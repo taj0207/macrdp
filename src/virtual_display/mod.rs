@@ -14,15 +14,366 @@ mod private_api;
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    screen_is_locked, shield_keeps_physical_main, take_detach_reenable_failed, CapturedPrimary,
-    DetachedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay,
+    activate_without_windows, arrange_displays, arrange_displays_for_session,
+    is_hidpi_virtual_display, online_display, online_display_ids, right_edge_excluding,
+    run_arrange_helper, run_select_mode_helper, screen_is_locked, shield_keeps_physical_main,
+    take_detach_reenable_failed, CapturedPrimary, DetachedPrimary, PrimaryOverride,
+    ShieldedPrimary, VirtualDisplay, ARRANGE_ARG, FOR_SESSION_ARG, SELECT_MODE_ARG,
 };
 
 #[cfg(not(target_os = "macos"))]
 pub use stub::{
-    screen_is_locked, take_detach_reenable_failed, CapturedPrimary, DetachedPrimary,
-    PrimaryOverride, ShieldedPrimary, VirtualDisplay,
+    arrange_displays, arrange_displays_for_session, is_hidpi_virtual_display, online_display_ids,
+    right_edge_excluding, screen_is_locked, take_detach_reenable_failed, CapturedPrimary,
+    DetachedPrimary, PrimaryOverride, ShieldedPrimary, VirtualDisplay,
 };
+
+/// When the virtual display runs HiDPI (`--virtual-display-hidpi`).
+#[derive(Clone, Debug)]
+pub enum HidpiPolicy {
+    /// Always 1:1 (the default).
+    Off,
+    /// Always HiDPI.
+    On,
+    /// Per connection, from the client's announced desktop scale factor
+    /// (percent; the cell is filled by the server when a client connects).
+    Auto(std::sync::Arc<std::sync::atomic::AtomicU32>),
+}
+
+impl HidpiPolicy {
+    /// May the display ever run HiDPI? Decides its panel size and product id
+    /// at creation, which can't change later.
+    pub fn capable(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Session pixels per UI point for the current (or next) connection:
+    /// 2 lays the UI out at half the session size (a Retina client), 1 at
+    /// the session size.
+    pub fn ui_scale(&self) -> u32 {
+        match self {
+            Self::Off => 1,
+            Self::On => 2,
+            Self::Auto(scale) => {
+                if scale_wants_hidpi(scale.load(std::sync::atomic::Ordering::Relaxed)) {
+                    2
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    /// Record a scale factor the client announced mid-session, in a monitor
+    /// layout (MS-RDPEDISP), and say whether it changes the UI scale. Windows
+    /// App sends one when its window moves to a display with a different
+    /// scale, e.g. from a Retina panel to a 1x external monitor. Only `Auto`
+    /// follows it; `None` (the field absent or out of range) changes nothing.
+    pub fn observe_client_scale(&self, desktop_scale_factor: Option<u32>) -> bool {
+        let (Self::Auto(cell), Some(factor)) = (self, desktop_scale_factor) else {
+            return false;
+        };
+        let before = self.ui_scale();
+        cell.store(factor, std::sync::atomic::Ordering::Relaxed);
+        self.ui_scale() != before
+    }
+}
+
+/// Whether a client's desktop scale factor (percent) asks for a 2× display.
+/// Windows App sends 200 with "Optimize for Retina displays" on and 100 with
+/// it off; macOS only offers 2× scaling, so anything short of 200 stays 1:1.
+pub fn scale_wants_hidpi(desktop_scale_factor: u32) -> bool {
+    desktop_scale_factor >= 200
+}
+
+/// Physical panel size, in millimetres, that a virtual display reports for a
+/// `width_px × height_px` framebuffer.
+///
+/// Without HiDPI this is purely cosmetic (a 27-inch 16:9 label in
+/// Displays.app). With HiDPI it decides whether the display is actually
+/// scaled: macOS offers both the 2× mode and a 1:1 duplicate at twice the
+/// point size, and picks between them by pixel density, which it derives from
+/// this size. It only picks the scaled mode inside a band — roughly 160 to
+/// 450 PPI measured on macOS 26.6, with too dense falling back to 1:1 just
+/// like too sparse. The size is fixed when the display is created while a
+/// live resize changes the pixel count, so the width is a constant chosen to
+/// keep common Retina session widths inside the band, not derived from the
+/// initial size.
+/// The pixel size a HiDPI panel's millimetre geometry is derived from, when
+/// it shouldn't follow the creation size: macrdp sets it to the configured
+/// `VD_WIDTH`x`VD_HEIGHT` because the display is created at the last client's
+/// size (src/last_size.rs), and a portrait or unusual-aspect client would
+/// otherwise fix a panel shape that keeps later Retina clients out of the 2x
+/// pixel-density band for the whole process.
+static PANEL_SIZE_PX: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// See [`PANEL_SIZE_PX`]. Only the first call counts.
+pub fn set_panel_size_px(width: u32, height: u32) {
+    let _ = PANEL_SIZE_PX.set((width, height));
+}
+
+/// The size [`panel_size_mm`] uses for a display created at `width`x`height`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn panel_basis(width: u32, height: u32) -> (u32, u32) {
+    PANEL_SIZE_PX.get().copied().unwrap_or((width, height))
+}
+
+pub fn panel_size_mm(width_px: u32, height_px: u32, hidpi: bool) -> (f64, f64) {
+    if !hidpi {
+        return (600.0, 338.0);
+    }
+    let aspect = f64::from(height_px.max(1)) / f64::from(width_px.max(1));
+    (HIDPI_PANEL_WIDTH_MM, HIDPI_PANEL_WIDTH_MM * aspect)
+}
+
+/// HiDPI panel width. On macOS 26.6 a panel this wide selected the scaled
+/// mode for framebuffers from 1440 to 4096 px wide (about 160 to 450 PPI);
+/// 1280 px fell back to 1:1. Outside that range the display runs 1:1 and
+/// `VirtualDisplay` reports it.
+const HIDPI_PANEL_WIDTH_MM: f64 = 233.0;
+
+/// Vendor id on every macrdp display descriptor ("macr"). The product id
+/// varies (regular, HiDPI, test), so a display is recognised by vendor and
+/// serial only.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const VENDOR_ID: u32 = 0x6D616372;
+
+/// Vendor and serial a display reports; ours carry the descriptor's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayIdentity {
+    pub vendor: u32,
+    pub serial: u32,
+}
+
+impl DisplayIdentity {
+    /// The identity this process gives its virtual display (see [`display_serial`]).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn ours() -> Self {
+        Self {
+            vendor: VENDOR_ID,
+            serial: display_serial(),
+        }
+    }
+}
+
+/// The serial of this process's main virtual display, once it exists (0 before).
+static DISPLAY_SERIAL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The serial a user's macrdp gives its main virtual display: the same on every
+/// start, so macOS recognises the display it already knows. It used to be the pid,
+/// and macOS keeps what it learns about each display for good (a ColorSync profile
+/// in `/Library/ColorSync/Profiles/Displays`, its stored mode and arrangement), so
+/// every start added a display macOS had never seen: a Mac mini had 164 macrdp
+/// profiles. The user id keeps two accounts' servers (fast user switching) apart.
+/// Bit 20 keeps it above every macOS pid (at most 99 999), the per-process fallback,
+/// and below 2^24, so [`crate::multi_monitor::extra_serial`] can put an index in the
+/// top byte.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn stable_serial(uid: u32) -> u32 {
+    0x0010_0000 | (uid & 0x000F_FFFF)
+}
+
+/// The main virtual display's serial: the one it was created with, else (before it
+/// exists) the stable one this process will try first.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn display_serial() -> u32 {
+    match DISPLAY_SERIAL.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => stable_serial(unsafe { libc::getuid() }),
+        serial => serial,
+    }
+}
+
+/// The serials to create the main virtual display with, in order: the stable one,
+/// then the pid, for when another macrdp of this user already holds the stable
+/// identity (macOS rejects a second display with the same vendor, product and
+/// serial).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn serial_candidates(uid: u32, pid: u32) -> [u32; 2] {
+    [stable_serial(uid), pid]
+}
+
+/// One online display, as the virtual display lookup sees it.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnlineDisplay {
+    pub id: u32,
+    pub identity: DisplayIdentity,
+    pub builtin: bool,
+    pub size_px: (u32, u32),
+}
+
+/// The virtual display's id among `online`: the cached id while it is still ours, else the
+/// live handle's (0 when unknown), else the only display with our vendor and serial, else the
+/// only external display of `size_px`. `None` while it is gone. Used both when a capture starts
+/// and when one reopens after SCK stopped it, so the two always agree.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn pick_display_id(
+    cached: u32,
+    live: u32,
+    online: &[OnlineDisplay],
+    ours: DisplayIdentity,
+    size_px: (u32, u32),
+) -> Option<u32> {
+    // A virtual display's reported identity can differ from the one we created, so a display
+    // is only disowned when it is clearly another macrdp process's.
+    let another_macrdp =
+        |d: &OnlineDisplay| d.identity.vendor == ours.vendor && d.identity.serial != ours.serial;
+    let online_ours = |id: u32| id != 0 && online.iter().any(|d| d.id == id && !another_macrdp(d));
+    if online_ours(cached) {
+        return Some(cached);
+    }
+    if online_ours(live) {
+        return Some(live);
+    }
+    let unique = |f: &dyn Fn(&OnlineDisplay) -> bool| {
+        let mut it = online.iter().filter(|d| f(d));
+        match (it.next(), it.next()) {
+            (Some(d), None) => Some(d.id),
+            _ => None,
+        }
+    };
+    unique(&|d| d.identity.vendor == ours.vendor && d.identity.serial == ours.serial)
+        .or_else(|| unique(&|d| !d.builtin && d.size_px == size_px && !another_macrdp(d)))
+}
+
+/// Where to put the physical panels while the virtual display sits at (0,0)
+/// as main: stacked ABOVE it. `vd_width` is the virtual display's width and
+/// `panels` is `(id, width, height)`, both in points; the result is
+/// `(id, x, y)` origins.
+///
+/// The Dock sits on the left, bottom or right edge of whichever display has
+/// that edge free, so a panel beside the virtual display takes that edge.
+/// With the panels to the right (the old layout), a right-side Dock went onto
+/// the hidden panel and never showed at the remote screen's right edge. Above
+/// leaves all three Dock edges free.
+///
+/// A hot corner also stops working at any corner a panel touches (measured:
+/// the right-hand layout killed top-right, a diagonal one top-left). So the
+/// first panel is centered over the top edge when it is narrower than the
+/// virtual display, which leaves all four corners free. A panel too wide for
+/// that goes diagonally above-left instead, touching only the top-left corner
+/// (centering it would cover both top corners); macOS keeps a corner-only
+/// layout as set. Further panels stack above the previous one, centered on
+/// it, so they never touch the virtual display. Measured live on macOS 26,
+/// 2026-11-27: the Dock on the virtual display for left, bottom and right in
+/// both layouts, and every corner live with the centered one.
+pub fn aside_origins(vd_width: i32, panels: &[(u32, i32, i32)]) -> Vec<(u32, i32, i32)> {
+    let mut prev: Option<(i32, i32, i32)> = None; // (x, y, width)
+    panels
+        .iter()
+        .map(|&(id, w, h)| {
+            let (w, h) = (w.max(1), h.max(1));
+            let (x, y) = match prev {
+                // At least one point of the top edge stays free on each side.
+                None if w <= vd_width - 2 => ((vd_width - w) / 2, -h),
+                None => (-w, -h),
+                Some((px, py, pw)) => (px + (pw - w) / 2, py - h),
+            };
+            prev = Some((x, y, w));
+            (id, x, y)
+        })
+        .collect()
+}
+
+/// Old virtual display ids and the ids WindowServer re-registered them under.
+static ID_REMAP: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Follows `remap` from `id` to the newest id; stops on a cycle.
+pub fn follow_remap(remap: &[(u32, u32)], id: u32) -> u32 {
+    let mut current = id;
+    for _ in 0..=remap.len() {
+        match remap.iter().rev().find(|&&(old, _)| old == current) {
+            Some(&(_, new)) if new != current => current = new,
+            _ => break,
+        }
+    }
+    current
+}
+
+/// Maps a possibly stale virtual display id to its current one.
+pub fn current_id(id: u32) -> u32 {
+    follow_remap(&ID_REMAP.lock().unwrap_or_else(|e| e.into_inner()), id)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn record_id_change(old: u32, new: u32) {
+    if old == new {
+        return;
+    }
+    let mut remap = ID_REMAP.lock().unwrap_or_else(|e| e.into_inner());
+    remap.retain(|&(o, _)| o != old && o != new);
+    remap.push((old, new));
+    tracing::warn!(old, new, "virtual display re-registered under a new id");
+}
+
+/// Wakes a sleeping display the way a local keypress does, without unlocking.
+#[cfg(target_os = "macos")]
+pub fn wake_display() {
+    use core_foundation::base::TCFType;
+    use core_foundation::string::{CFString, CFStringRef};
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOPMAssertionDeclareUserActivity(
+            name: CFStringRef,
+            user_type: u32,
+            assertion_id: *mut u32,
+        ) -> i32;
+    }
+    // Reusing the id refreshes one assertion instead of piling up new ones.
+    static ASSERTION: AtomicU32 = AtomicU32::new(0);
+    let name = CFString::new("macrdp client connected");
+    let mut id = ASSERTION.load(Ordering::Relaxed);
+    // 0 is kIOPMUserActiveLocal.
+    let r = unsafe { IOPMAssertionDeclareUserActivity(name.as_concrete_TypeRef(), 0, &mut id) };
+    if r == 0 {
+        ASSERTION.store(id, Ordering::Relaxed);
+    } else {
+        tracing::warn!(ioreturn = r, "IOPMAssertionDeclareUserActivity failed");
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn wake_display() {}
+
+/// Whether any online display is asleep. Online, not active: while the
+/// displays sleep none of them is active (measured on the mini, macOS 26.5:
+/// the active list was empty, both displays online and asleep).
+#[cfg(target_os = "macos")]
+pub fn any_display_asleep() -> bool {
+    extern "C" {
+        fn CGDisplayIsAsleep(display: u32) -> u32;
+    }
+    macos::online_displays()
+        .map(|ids| {
+            ids.into_iter()
+                .any(|id| unsafe { CGDisplayIsAsleep(id) } != 0)
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn any_display_asleep() -> bool {
+    false
+}
+
+/// Wakes the displays and waits up to `timeout` for them to come up.
+/// Does nothing while every display is awake, so the Mac's idle timers aren't reset.
+pub fn wake_displays_and_wait(timeout: std::time::Duration) {
+    if !any_display_asleep() {
+        return;
+    }
+    wake_display();
+    let deadline = std::time::Instant::now() + timeout;
+    while any_display_asleep() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    tracing::info!(
+        still_asleep = any_display_asleep(),
+        "woke the displays for a client"
+    );
+}
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -43,6 +394,80 @@ mod macos {
     // race and reject the second with CGError 1001.
     const TX_SETTLE: Duration = Duration::from_millis(200);
 
+    /// Adds the moves that put `physicals` above the virtual display `vd`,
+    /// which the same transaction puts at (0,0) (see `super::aside_origins`).
+    fn configure_physicals_aside(
+        config: &core_graphics::display::CGDisplayConfigRef,
+        vd: u32,
+        physicals: impl IntoIterator<Item = u32>,
+    ) -> Result<()> {
+        let sizes: Vec<(u32, i32, i32)> = physicals
+            .into_iter()
+            .map(|id| {
+                let s = CGDisplay::new(id).bounds().size;
+                (id, s.width.round() as i32, s.height.round() as i32)
+            })
+            .collect();
+        for (id, x, y) in super::aside_origins(
+            CGDisplay::new(vd).bounds().size.width.round() as i32,
+            &sizes,
+        ) {
+            CGDisplay::new(id)
+                .configure_display_origin(config, x, y)
+                .map_err(|e| {
+                    anyhow!("CGConfigureDisplayOrigin(physical {id}, {x}, {y}): CGError {e}")
+                })?;
+        }
+        Ok(())
+    }
+
+    /// Moves `physicals` back to where `aside_origins` puts them for the
+    /// virtual display's CURRENT width, with the virtual display at (0,0).
+    /// For a live re-mode: install placed the panels for the width at connect,
+    /// and a client that shrinks the virtual display below a centred panel's
+    /// width would leave that panel covering both top corners (or beside the
+    /// virtual display, taking a Dock edge). Returns whether anything moved;
+    /// with every display already in place it opens no transaction, since a
+    /// reconfiguration resets the capture-primary gamma blanking.
+    fn reposition_physicals_aside(vd: u32, physicals: &[u32]) -> Result<bool> {
+        if physicals.is_empty() {
+            return Ok(false);
+        }
+        let vd_display = CGDisplay::new(vd);
+        let vd_bounds = vd_display.bounds();
+        let sizes: Vec<(u32, i32, i32)> = physicals
+            .iter()
+            .map(|&id| {
+                let s = CGDisplay::new(id).bounds().size;
+                (id, s.width.round() as i32, s.height.round() as i32)
+            })
+            .collect();
+        let want = super::aside_origins(vd_bounds.size.width.round() as i32, &sizes);
+        let vd_in_place = (
+            vd_bounds.origin.x.round() as i32,
+            vd_bounds.origin.y.round() as i32,
+        ) == (0, 0);
+        let panels_in_place = want.iter().all(|&(id, x, y)| {
+            let o = CGDisplay::new(id).bounds().origin;
+            (o.x.round() as i32, o.y.round() as i32) == (x, y)
+        });
+        if vd_in_place && panels_in_place {
+            return Ok(false);
+        }
+        // In a helper process, like every arrangement made after a re-mode: a
+        // configuration made in macrdp's own process freezes its view of the
+        // display. Doing this in-process (live 2026-11-28) left macrdp reading
+        // the virtual display at the size it had then, so the next resize that
+        // worked (system_profiler showed the new mode) looked failed to it.
+        // For the session, like the install transactions it re-runs: an
+        // app-scoped one would end with the helper.
+        let mut origins = vec![(vd, 0, 0)];
+        origins.extend(want);
+        arrange_displays_for_session(&origins)
+            .context("re-placing the hidden panels for the new width")?;
+        Ok(true)
+    }
+
     /// Set true by `DetachedPrimary::drop` when its re-enable transaction is
     /// exhausted (the panel is left disabled). On macOS 26.x the CGS app-scoped
     /// display *disable* is not reversible in-process — only the process exiting
@@ -55,6 +480,96 @@ mod macos {
     /// (guard-type-generic) watcher.
     static DETACH_REENABLE_FAILED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+
+    /// Display id of the HiDPI virtual display (0 = none). The capture path
+    /// needs the display's backing pixel size, and `CGDisplayCopyDisplayMode`
+    /// returns nothing for a virtual display, so the scale is recorded here
+    /// when the display is created. Process-global because there is at most
+    /// one macrdp virtual display per process.
+    static HIDPI_DISPLAY_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// Whether `display_id` is macrdp's virtual display running HiDPI (2×
+    /// pixels per point) via `--virtual-display-hidpi`.
+    pub fn is_hidpi_virtual_display(display_id: u32) -> bool {
+        display_id != 0 && HIDPI_DISPLAY_ID.load(std::sync::atomic::Ordering::Relaxed) == display_id
+    }
+
+    /// Drops `display_id` from the HiDPI registry (it was replaced).
+    fn forget_scale(display_id: u32) {
+        let _ = HIDPI_DISPLAY_ID.compare_exchange(
+            display_id,
+            0,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// First argument that turns the binary into a one-shot helper: select
+    /// the display mode given by the next argument (`id,width,height,pixel
+    /// width`, sizes in points) and exit. See `select_mode_out_of_process`.
+    pub const SELECT_MODE_ARG: &str = "--select-display-mode";
+
+    /// Carries the same spec to a test binary acting as the helper.
+    #[cfg(test)]
+    pub(super) const TEST_SELECT_MODE_ENV: &str = "MACRDP_TEST_SELECT_MODE";
+
+    const HELPER_SELECTED: i32 = 0;
+    const HELPER_NOT_LISTED: i32 = 3;
+
+    /// Body of the helper process. Returns its exit code.
+    pub fn run_select_mode_helper(spec: &str) -> i32 {
+        let v: Vec<u32> = spec.split(',').filter_map(|x| x.parse().ok()).collect();
+        let &[display, w, h, px_w] = v.as_slice() else {
+            eprintln!("{SELECT_MODE_ARG}: expected id,width,height,pixel-width, got {spec:?}");
+            return 2;
+        };
+        match private_api::select_mode(display, w, h, px_w) {
+            Ok(true) => HELPER_SELECTED,
+            Ok(false) => HELPER_NOT_LISTED,
+            Err(e) => {
+                eprintln!("{SELECT_MODE_ARG}: {e:#}");
+                1
+            }
+        }
+    }
+
+    /// The display helpers (mode selection, arrangement) are waited for on the
+    /// thread that serves RDP, so one stuck in a display reconfiguration must
+    /// not hold it forever. They normally finish within a second.
+    const DISPLAY_HELPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    /// Select a mode from the display's own list, in a short-lived helper
+    /// process. `Ok(false)` when the display doesn't list it.
+    ///
+    /// It has to be another process: once a process has configured a display
+    /// this way, its own `CGDisplayBounds` / `CGDisplayCopyDisplayMode` stay
+    /// on that mode for good while the display goes on changing (observed on
+    /// macOS 26.6.2), and capture and input read those.
+    fn select_mode_out_of_process(display: u32, w: u32, h: u32, px_w: u32) -> Result<bool> {
+        let spec = format!("{display},{w},{h},{px_w}");
+        let exe = std::env::current_exe().context("locating the macrdp binary")?;
+        let mut cmd = std::process::Command::new(exe);
+        #[cfg(not(test))]
+        cmd.arg(SELECT_MODE_ARG).arg(&spec);
+        #[cfg(test)]
+        cmd.args([
+            "--exact",
+            "virtual_display::tests::select_mode_helper",
+            "--ignored",
+        ])
+        .env(TEST_SELECT_MODE_ENV, &spec);
+        let out = crate::command::run_with_timeout(cmd, DISPLAY_HELPER_TIMEOUT)
+            .map_err(|e| anyhow!("display-mode helper: {e}"))?;
+        match out.status.code() {
+            Some(HELPER_SELECTED) => Ok(true),
+            Some(HELPER_NOT_LISTED) => Ok(false),
+            _ => Err(anyhow!(
+                "display-mode helper failed ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+        }
+    }
 
     /// Read-and-clear the "detach left the physical panel stuck-disabled" flag
     /// (see [`DETACH_REENABLE_FAILED`]). Returns true at most once per failure.
@@ -72,12 +587,183 @@ mod macos {
         private_api::screen_is_locked()
     }
 
+    /// Bring `pid` to the front without making it open a window (a
+    /// windowless Finder). See `private_api::activate_without_windows`.
+    pub fn activate_without_windows(pid: libc::pid_t) -> bool {
+        private_api::activate_without_windows(pid)
+    }
+
+    /// How the virtual display lookup sees display `id`.
+    pub fn online_display(id: CGDirectDisplayID) -> super::OnlineDisplay {
+        extern "C" {
+            fn CGDisplayVendorNumber(display: CGDirectDisplayID) -> u32;
+            fn CGDisplaySerialNumber(display: CGDirectDisplayID) -> u32;
+        }
+        let d = CGDisplay::new(id);
+        let size_px = d.display_mode().map_or((0, 0), |m| {
+            (m.pixel_width() as u32, m.pixel_height() as u32)
+        });
+        super::OnlineDisplay {
+            id,
+            identity: unsafe {
+                super::DisplayIdentity {
+                    vendor: CGDisplayVendorNumber(id),
+                    serial: CGDisplaySerialNumber(id),
+                }
+            },
+            builtin: d.is_builtin(),
+            size_px,
+        }
+    }
+
+    /// Every online display's id (an empty list if the query fails).
+    pub fn online_display_ids() -> Vec<u32> {
+        online_displays().unwrap_or_default()
+    }
+
+    /// The right edge (global points) of the online displays not in
+    /// `exclude`; 0 if there are none.
+    pub fn right_edge_excluding(exclude: &[u32]) -> f64 {
+        online_displays()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| !exclude.contains(id))
+            .map(|id| {
+                let b = CGDisplay::new(id).bounds();
+                b.origin.x + b.size.width
+            })
+            .fold(0.0, f64::max)
+    }
+
+    /// First argument that turns the binary into a one-shot helper: move
+    /// the displays given by the next argument (`id:x:y,id:x:y,...`, global
+    /// points) and exit. See `arrange_displays`.
+    pub const ARRANGE_ARG: &str = "--arrange-displays";
+
+    /// Optional third argument of the arrange helper: complete the
+    /// configuration for the login session instead of the helper's own
+    /// lifetime (see `arrange_displays_for_session`).
+    pub const FOR_SESSION_ARG: &str = "--for-session";
+
+    /// Body of the arrange helper process. Returns its exit code.
+    pub fn run_arrange_helper(spec: &str, for_session: bool) -> i32 {
+        let parsed: Option<Vec<(u32, i32, i32)>> = spec
+            .split(',')
+            .map(|item| {
+                let mut f = item.split(':');
+                Some((
+                    f.next()?.parse().ok()?,
+                    f.next()?.parse().ok()?,
+                    f.next()?.parse().ok()?,
+                ))
+            })
+            .collect();
+        let Some(origins) = parsed else {
+            eprintln!("{ARRANGE_ARG}: expected id:x:y,..., got {spec:?}");
+            return 2;
+        };
+        match arrange_in_process(&origins, for_session) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("{ARRANGE_ARG}: {e:#}");
+                1
+            }
+        }
+    }
+
+    /// Moves each `(display id, x, y)` to its origin in the global display
+    /// space (points), in one transaction, in a short-lived helper process.
+    ///
+    /// Another process, like `select_mode_out_of_process`: after macrdp
+    /// configured displays itself, its own view of the main display stayed
+    /// frozen, so a later re-mode that had worked (system_profiler showed the
+    /// new size) looked failed to macrdp, and input mapped with the old
+    /// bounds (seen live 2026-11-25). App-scoped in the helper, so it outlives
+    /// the helper only as a process-less arrangement macOS keeps until the
+    /// next reconfiguration; every multi-monitor setup re-arranges after a
+    /// re-mode.
+    pub fn arrange_displays(origins: &[(u32, i32, i32)]) -> Result<()> {
+        arrange_out_of_process(origins, false)
+    }
+
+    /// Like [`arrange_displays`], but the arrangement lasts for the login
+    /// session. An app-scoped one ends with the helper process, which undid
+    /// moving a virtual display to (0,0) as the main display at once (live
+    /// 2026-11-26, `--main-display-while-connected`), as it did for the
+    /// headless modes (#161). The virtual displays still go with macrdp, so
+    /// after a crash macOS makes the remaining physical display main again; an
+    /// odd arrangement of several physical displays lasts until logout at worst.
+    pub fn arrange_displays_for_session(origins: &[(u32, i32, i32)]) -> Result<()> {
+        arrange_out_of_process(origins, true)
+    }
+
+    fn arrange_out_of_process(origins: &[(u32, i32, i32)], for_session: bool) -> Result<()> {
+        if origins.is_empty() {
+            return Ok(());
+        }
+        let spec = origins
+            .iter()
+            .map(|(id, x, y)| format!("{id}:{x}:{y}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        #[cfg(test)]
+        {
+            let _ = spec;
+            arrange_in_process(origins, for_session)
+        }
+        #[cfg(not(test))]
+        {
+            let exe = std::env::current_exe().context("locating the macrdp binary")?;
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg(ARRANGE_ARG).arg(&spec);
+            if for_session {
+                cmd.arg(FOR_SESSION_ARG);
+            }
+            let out = crate::command::run_with_timeout(cmd, DISPLAY_HELPER_TIMEOUT)
+                .map_err(|e| anyhow!("display-arrange helper: {e}"))?;
+            if out.status.success() {
+                Ok(())
+            } else {
+                Err(anyhow!(
+                    "display-arrange helper failed ({}): {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ))
+            }
+        }
+    }
+
+    fn arrange_in_process(origins: &[(u32, i32, i32)], for_session: bool) -> Result<()> {
+        let Some(&(first, _, _)) = origins.first() else {
+            return Ok(());
+        };
+        let any = CGDisplay::new(first);
+        let config = any
+            .begin_configuration()
+            .map_err(|e| anyhow!("CGBeginDisplayConfiguration (arrange): CGError {e}"))?;
+        for &(id, x, y) in origins {
+            if let Err(e) = CGDisplay::new(id).configure_display_origin(&config, x, y) {
+                let _ = any.cancel_configuration(&config);
+                return Err(anyhow!(
+                    "CGConfigureDisplayOrigin(display={id}, {x}, {y}) (arrange): CGError {e}"
+                ));
+            }
+        }
+        let scope = if for_session {
+            CGConfigureOption::ConfigureForSession
+        } else {
+            CGConfigureOption::ConfigureForAppOnly
+        };
+        any.complete_configuration(&config, scope)
+            .map_err(|e| anyhow!("CGCompleteDisplayConfiguration (arrange): CGError {e}"))
+    }
+
     // CGGetOnlineDisplayList is a public CoreGraphics symbol but isn't in the
     // core-graphics crate. "Online" includes both active displays and any
     // online-but-currently-disabled displays — which is exactly the set we
     // need to look at when recovering from a prior install/drop that left a
     // physical display stuck disabled.
-    fn online_displays() -> Result<Vec<CGDirectDisplayID>, CGError> {
+    pub(super) fn online_displays() -> Result<Vec<CGDirectDisplayID>, CGError> {
         extern "C" {
             fn CGGetOnlineDisplayList(
                 max_displays: u32,
@@ -105,15 +791,134 @@ mod macos {
     pub struct VirtualDisplay {
         // RAII: dropped last so the CG handle is released after we've
         // logged anything we want to log about it.
-        _handle: private_api::Handle,
+        handle: Option<private_api::Handle>,
         display_id: u32,
+        refresh_hz: u32,
+        /// The descriptor serial: the stable per-user one (or the pid) for the
+        /// main display, unique per display in a multi-monitor session. Identifies the display after
+        /// WindowServer re-registers it (`refresh_id`).
+        serial: u32,
+        /// The descriptor product id, when not the default for the mode
+        /// (a multi-monitor session's extra displays).
+        product: Option<u32>,
         origin_pts: (f64, f64),
         size_pts: (f64, f64),
+        /// Created HiDPI (`--virtual-display-hidpi`): every mode is applied
+        /// with `hiDPI=1` and only the point size changes. Whether macOS
+        /// actually chose the scaled mode is recorded in `HIDPI_DISPLAY_ID`,
+        /// which the capture path reads.
+        hidpi: bool,
+        /// Session pixels per UI point: 2 for a Retina client (the UI is laid
+        /// out at half the session size), 1 for a 1x client (UI at the
+        /// session size, captured down from the 2x backing). Always 1
+        /// without `hidpi`.
+        ui_scale: u32,
+        /// Framebuffer size in pixels the display was last asked for. Kept
+        /// separately from `size_pts × ui_scale` because an odd pixel count
+        /// can't be halved exactly.
+        mode_px: (u32, u32),
+    }
+
+    /// How long a reading that matches the pre-resize bounds is treated as
+    /// "not applied yet" rather than as the outcome of the new mode.
+    const SETTLE: Duration = Duration::from_millis(1000);
+
+    /// Point size of the mode for a `px`-pixel session at `ui_scale`.
+    fn mode_points(px: u32, ui_scale: u32) -> u32 {
+        (px / ui_scale.max(1)).max(1)
+    }
+
+    /// What a mode request actually produced.
+    #[derive(Debug)]
+    pub(super) enum Landed {
+        /// The requested point size.
+        Exact,
+        /// HiDPI requested, but macOS chose the 1:1 duplicate at twice the
+        /// point size (pixel density outside the band it accepts).
+        OneToOne,
+        /// HiDPI requested, but macOS chose the half-size HiDPI variant
+        /// (W/2 points at W pixels) — see `resize`.
+        HalfVariant,
+        /// HiDPI requested, and the point size is right, but the display
+        /// is 1:1 (W points at W pixels). `CGDisplayBounds` can't tell this
+        /// from `Exact`; only the mode's pixel width can.
+        Unscaled,
+    }
+
+    /// Classify one reading after a mode request for `mode` points.
+    /// `pixel_w` is the current mode's pixel width when CoreGraphics
+    /// reports one. `moved` = the bounds differ from before the request;
+    /// `waited` = `SETTLE` has passed. A reading that matches the old mode
+    /// may just be the old mode still showing, so outcomes that can't be
+    /// told apart from it only count once the bounds moved or after a
+    /// settle.
+    pub(super) fn classify_landing(
+        hidpi: bool,
+        mode: (u32, u32),
+        bounds: (u32, u32),
+        pixel_w: Option<u32>,
+        moved: bool,
+        waited: bool,
+    ) -> Option<Landed> {
+        let settled = moved || waited;
+        let (mode_w, mode_h) = mode;
+        if !hidpi {
+            return (bounds == mode).then_some(Landed::Exact);
+        }
+        if bounds == mode {
+            return match pixel_w {
+                Some(px) if px == 2 * mode_w => Some(Landed::Exact),
+                // The point size is right but the pixels aren't 2x yet;
+                // give it the full settle before calling it 1:1.
+                Some(px) if px == mode_w && waited => Some(Landed::Unscaled),
+                Some(_) => None,
+                // No pixel reading: the 1:1 and 2x modes of this point size
+                // look the same, so don't accept the old mode as the new.
+                None => settled.then_some(Landed::Exact),
+            };
+        }
+        // With a pixel reading, each outcome also has to have its own pixel
+        // count, so a mode that simply didn't change isn't mistaken for one
+        // (1920 points at 3840 pixels, left in place, reads as twice a
+        // 960-point request).
+        if settled && bounds == (mode_w * 2, mode_h * 2) && pixel_w.is_none_or(|px| px == bounds.0)
+        {
+            return Some(Landed::OneToOne);
+        }
+        if settled
+            && bounds == (mode_w / 2, mode_h / 2)
+            && pixel_w.is_none_or(|px| px == 2 * bounds.0)
+        {
+            return Some(Landed::HalfVariant);
+        }
+        None
+    }
+
+    /// After a HiDPI request for `mode` points landed on the 1:1 duplicate
+    /// (`bounds` = twice the points, at one pixel per point), the HiDPI
+    /// request whose 1:1 duplicate is the session size itself: half the
+    /// points, rounded up.
+    ///
+    /// A small client (an iPhone asks for 952x509 at 1x) lands there because
+    /// macOS won't scale such a small framebuffer. The duplicate it picks has
+    /// twice the session's points, shrunk by half for the client, which blurs
+    /// text; the 2x mode of those doubled points (tried first) still shrank
+    /// 4x and drew the desktop at half size. Half the points lands on a 1:1
+    /// mode at the session size, captured with no scaling: one desktop pixel
+    /// per client pixel, at the 1x size the client asked for.
+    pub(super) fn session_size_one_to_one_mode(
+        hidpi: bool,
+        mode: (u32, u32),
+        bounds: (u32, u32),
+    ) -> Option<(u32, u32)> {
+        let doubled = (mode.0.checked_mul(2)?, mode.1.checked_mul(2)?);
+        let half = (mode.0.div_ceil(2), mode.1.div_ceil(2));
+        (hidpi && bounds == doubled && half.0 > 0 && half.1 > 0).then_some(half)
     }
 
     impl VirtualDisplay {
-        /// Allocate a headless display at `width × height` pixels and
-        /// `refresh_hz` Hz. Refresh rate is mostly cosmetic — the RDP
+        /// Allocate a headless display for a `width × height`-pixel session
+        /// at `refresh_hz` Hz. Refresh rate is mostly cosmetic — the RDP
         /// server's frame cadence is independent — but a real value
         /// keeps `Displays.app` from looking weird.
         ///
@@ -121,9 +926,70 @@ mod macos {
         /// if any of the underlying CG symbols / Obj-C classes can't be
         /// resolved on this macOS version. Caller should treat that as
         /// "this feature isn't usable here," not a fatal bug.
-        pub fn new(width: u32, height: u32, refresh_hz: u32) -> Result<Self> {
-            let handle = private_api::create(width, height, refresh_hz, "macrdp")
-                .context("creating virtual display")?;
+        ///
+        /// With `hidpi` the display is a Retina-style 2× display for its
+        /// whole life, and `ui_scale` picks its point size (`width /
+        /// ui_scale`). It is never switched to 1:1: on the dense panel HiDPI
+        /// needs, a display created 1:1 comes up at a mode macOS picks itself,
+        /// and switching a live one HiDPI → 1:1 left the desktop composited
+        /// into a corner of the framebuffer.
+        pub fn new(
+            width: u32,
+            height: u32,
+            refresh_hz: u32,
+            hidpi: bool,
+            ui_scale: u32,
+        ) -> Result<Self> {
+            let [stable, pid] =
+                super::serial_candidates(unsafe { libc::getuid() }, std::process::id());
+            let vd = match Self::new_with_identity(
+                width, height, refresh_hz, hidpi, ui_scale, stable, None,
+            ) {
+                Ok(vd) => vd,
+                Err(error) => {
+                    tracing::info!(
+                        %error,
+                        serial = stable,
+                        "virtual display: the stable identity was refused (another macrdp of this \
+                         user may hold it); using a per-process one"
+                    );
+                    Self::new_with_identity(width, height, refresh_hz, hidpi, ui_scale, pid, None)?
+                }
+            };
+            super::DISPLAY_SERIAL.store(vd.serial, std::sync::atomic::Ordering::Relaxed);
+            Ok(vd)
+        }
+
+        /// [`new`](Self::new) with the descriptor serial and, optionally,
+        /// product id given: a multi-monitor session's extra displays each
+        /// need their own of both (macOS remembers modes per vendor/product).
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_with_identity(
+            width: u32,
+            height: u32,
+            refresh_hz: u32,
+            hidpi: bool,
+            ui_scale: u32,
+            serial: u32,
+            product: Option<u32>,
+        ) -> Result<Self> {
+            let ui_scale = if hidpi { ui_scale.max(1) } else { 1 };
+            let (mode_w, mode_h) = (mode_points(width, ui_scale), mode_points(height, ui_scale));
+            let handle = private_api::create(
+                mode_w,
+                mode_h,
+                refresh_hz,
+                "macrdp",
+                hidpi,
+                hidpi,
+                {
+                    let (pw, ph) = super::panel_basis(width, height);
+                    super::panel_size_mm(pw, ph, hidpi)
+                },
+                serial,
+                product,
+            )
+            .context("creating virtual display")?;
 
             // CGDisplayBounds gives both the origin (in global point space)
             // and the point-space size. macOS auto-arranges new displays
@@ -140,16 +1006,245 @@ mod macos {
                 ));
             }
 
-            Ok(Self {
-                _handle: handle,
+            let mut vd = Self {
+                handle: Some(handle),
                 display_id: id,
+                refresh_hz,
+                serial,
+                product,
                 origin_pts: (bounds.origin.x, bounds.origin.y),
                 size_pts: (bounds.size.width, bounds.size.height),
-            })
+                hidpi,
+                ui_scale,
+                mode_px: (width, height),
+            };
+            let (mode_w, quiet) = vd.fit_small_one_to_one(mode_w, mode_h);
+            vd.record_scale(mode_w, quiet);
+            Ok(vd)
+        }
+
+        /// If macOS just put a HiDPI request for `mode_w x mode_h` points on
+        /// the 1:1 duplicate, ask for half the points so the duplicate macOS
+        /// picks is the session size (see [`session_size_one_to_one_mode`]).
+        /// Returns the point width to hand `record_scale`, and whether the
+        /// display is now deliberately 1:1. When that doesn't land, the
+        /// original request is re-applied, which lands on the doubled 1:1
+        /// duplicate as before.
+        fn fit_small_one_to_one(&mut self, mode_w: u32, mode_h: u32) -> (u32, bool) {
+            let bounds = (self.size_pts.0 as u32, self.size_pts.1 as u32);
+            let Some((half_w, half_h)) =
+                session_size_one_to_one_mode(self.hidpi, (mode_w, mode_h), bounds)
+            else {
+                return (mode_w, false);
+            };
+            match self.apply_and_wait(half_w, half_h) {
+                Ok(Landed::OneToOne) => {
+                    tracing::info!(
+                        requested_points = ?(mode_w, mode_h),
+                        points = ?self.size_pts,
+                        "--virtual-display-hidpi: macOS wouldn't scale this small size; running \
+                         the display 1:1 at the session size instead, so it's captured without \
+                         scaling"
+                    );
+                    return (self.size_pts.0 as u32, true);
+                }
+                Ok(landed) => tracing::info!(
+                    points = ?(half_w, half_h),
+                    ?landed,
+                    "virtual display: the session-size 1:1 mode didn't take"
+                ),
+                Err(e) => tracing::info!(
+                    points = ?(half_w, half_h),
+                    error = %format!("{e:#}"),
+                    "virtual display: the session-size 1:1 mode didn't take"
+                ),
+            }
+            if let Err(e) = self.apply_and_wait(mode_w, mode_h) {
+                tracing::warn!(
+                    points = ?(mode_w, mode_h),
+                    error = %format!("{e:#}"),
+                    "virtual display: re-applying the mode after the 1:1 attempt failed"
+                );
+            }
+            (mode_w, false)
+        }
+
+        /// Pixel width of the display's current mode, from
+        /// `CGDisplayCopyDisplayMode`. `CGDisplayBounds` only gives points,
+        /// which read the same for the 1:1 and 2x modes of one point size.
+        fn pixel_width(&self) -> Option<u32> {
+            CGDisplay::new(self.display_id)
+                .display_mode()
+                .map(|m| m.pixel_width() as u32)
+                .filter(|&px| px > 0)
+        }
+
+        /// Work out which scale macOS actually gave the display after a mode
+        /// was applied, from its point width. With HiDPI requested, macOS can
+        /// still choose the 1:1 duplicate (twice the point size) when the
+        /// panel density is out of range; the capture path has to know, so
+        /// the shared registry follows what was chosen, not what was asked.
+        /// `one_to_one_by_choice`: the display was put on 1:1 deliberately
+        /// (`fit_small_one_to_one`), so the fallback warning doesn't apply.
+        fn record_scale(&mut self, mode_w: u32, one_to_one_by_choice: bool) {
+            let points_w = self.size_pts.0 as u32;
+            let scaled = self.hidpi
+                && points_w == mode_w
+                && self.pixel_width().is_none_or(|px| px == 2 * points_w);
+            if scaled {
+                HIDPI_DISPLAY_ID.store(self.display_id, std::sync::atomic::Ordering::Relaxed);
+                return;
+            }
+            let _ = HIDPI_DISPLAY_ID.compare_exchange(
+                self.display_id,
+                0,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            if self.hidpi && !one_to_one_by_choice {
+                tracing::warn!(
+                    requested_points = ?(mode_w, self.size_pts.1),
+                    bounds = ?self.size_pts,
+                    session_px = ?self.mode_px,
+                    "--virtual-display-hidpi: macOS did not select the scaled mode for this \
+                     size (pixel density out of range); the display is running 1:1"
+                );
+            }
+        }
+
+        /// Framebuffer size in pixels the display was last set to.
+        /// The descriptor serial the display was created with.
+        #[cfg(test)]
+        pub fn serial(&self) -> u32 {
+            self.serial
+        }
+
+        pub fn mode_px(&self) -> (u32, u32) {
+            self.mode_px
+        }
+
+        /// Session pixels per UI point the display was last set to.
+        pub fn ui_scale(&self) -> u32 {
+            self.ui_scale
         }
 
         pub fn display_id(&self) -> u32 {
             self.display_id
+        }
+
+        /// Re-resolves the id WindowServer may have changed (seen across lock and display sleep).
+        pub fn refresh_id(&mut self) -> Option<u32> {
+            let live = self.handle.as_ref().map_or(0, |h| h.live_display_id());
+            // A failed query says nothing about the display: keep the id we have.
+            let online: Vec<_> = match online_displays() {
+                Ok(ids) => ids.into_iter().map(online_display).collect(),
+                Err(e) => {
+                    tracing::warn!(
+                        error = e,
+                        "CGGetOnlineDisplayList failed; keeping the cached display id"
+                    );
+                    return Some(self.display_id);
+                }
+            };
+            let size_px = self.backing_px();
+            let id = super::pick_display_id(
+                self.display_id,
+                live,
+                &online,
+                super::DisplayIdentity {
+                    vendor: super::VENDOR_ID,
+                    serial: self.serial,
+                },
+                size_px,
+            )?;
+            if id != self.display_id {
+                super::record_id_change(self.display_id, id);
+                forget_scale(self.display_id);
+                self.display_id = id;
+                let b = CGDisplay::new(id).bounds();
+                if b.size.width > 0.0 && b.size.height > 0.0 {
+                    self.origin_pts = (b.origin.x, b.origin.y);
+                    self.size_pts = (b.size.width, b.size.height);
+                }
+                // Record which scale the display has now under its new id, and
+                // let the next sync re-apply the session's mode.
+                self.record_scale(self.size_pts.0 as u32, false);
+                self.mode_px = (0, 0);
+            }
+            Some(id)
+        }
+
+        /// The framebuffer size in pixels: the session size last applied, else
+        /// the point size at the scale macOS gave the display.
+        fn backing_px(&self) -> (u32, u32) {
+            if self.mode_px != (0, 0) {
+                return self.mode_px;
+            }
+            let scale = if is_hidpi_virtual_display(self.display_id) {
+                2
+            } else {
+                1
+            };
+            (
+                self.size_pts.0 as u32 * scale,
+                self.size_pts.1 as u32 * scale,
+            )
+        }
+
+        /// Re-resolves the id, recreating the display if gone; returns whether the id moved.
+        pub fn ensure_live(&mut self) -> Result<bool> {
+            let before = self.display_id;
+            // A display can be missing from the list for a moment (around a wake),
+            // so look a few times before replacing it.
+            let mut found = self.refresh_id().is_some();
+            for _ in 0..3 {
+                if found {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+                found = self.refresh_id().is_some();
+            }
+            if !found {
+                tracing::warn!(
+                    display_id = before,
+                    "virtual display is gone; recreating it"
+                );
+                self.recreate()?;
+            }
+            Ok(self.display_id != before)
+        }
+
+        /// Replaces the display with a fresh one of the same pixel size, HiDPI
+        /// setting and UI scale. The recorded mode is cleared, so the next
+        /// sync re-applies the session's mode.
+        pub fn recreate(&mut self) -> Result<()> {
+            let (width, height) = self.backing_px();
+            let before = self.display_id;
+            forget_scale(before);
+            // WindowServer rejects our serial while the old display is alive.
+            self.handle = None;
+            *self = Self::new_with_identity(
+                width,
+                height,
+                self.refresh_hz,
+                self.hidpi,
+                self.ui_scale,
+                self.serial,
+                self.product,
+            )?;
+            self.mode_px = (0, 0);
+            super::record_id_change(before, self.display_id);
+            Ok(())
+        }
+
+        /// Re-reads the display's position and size after something else
+        /// moved it (a multi-monitor arrangement).
+        pub fn refresh_bounds(&mut self) {
+            let b = CGDisplay::new(self.display_id).bounds();
+            if b.size.width > 0.0 && b.size.height > 0.0 {
+                self.origin_pts = (b.origin.x, b.origin.y);
+                self.size_pts = (b.size.width, b.size.height);
+            }
         }
 
         pub fn origin_pts(&self) -> (f64, f64) {
@@ -160,34 +1255,148 @@ mod macos {
             self.size_pts
         }
 
-        /// Live-resize the display to a new mode (client-driven session
-        /// resize). Re-applies settings with a single mode at the new size
-        /// — the WindowServer treats it like a physical monitor changing
-        /// resolution (windows re-layout, bounds update) — then polls
-        /// `CGDisplayBounds` until the new size is visible (the apply is
-        /// async on the WindowServer side; creation has the same
-        /// zero-size-rect race, handled there by erroring). The display id
-        /// is stable across the resize; the global-space origin can shift,
-        /// so both cached values are refreshed. Virtual displays are
-        /// always 1:1 points-to-pixels (no HiDPI backing — see the
-        /// known-quirks note), so the expected bounds equal the mode size.
-        pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
-            self._handle
-                .apply_mode(width, height, 60)
-                .context("re-applying virtual display mode")?;
+        /// Live-resize the display for a `width × height`-pixel session
+        /// (client-driven session resize, or a new client). Re-applies
+        /// settings with a single mode — the WindowServer treats it like a
+        /// physical monitor changing resolution (windows re-layout, bounds
+        /// update) — then polls `CGDisplayBounds` until the new size is
+        /// visible. The display id is stable; the global-space origin can
+        /// shift, so both cached values are refreshed. On a HiDPI display the
+        /// mode is `width / ui_scale` points and stays HiDPI.
+        pub fn resize(&mut self, width: u32, height: u32, ui_scale: u32) -> Result<()> {
+            let ui_scale = if self.hidpi { ui_scale.max(1) } else { 1 };
+            let (mode_w, mode_h) = (mode_points(width, ui_scale), mode_points(height, ui_scale));
+            // Until this succeeds the display is in no known mode (a failure
+            // can leave it on a variant, or half-way through the steps
+            // below), so forget the last size. Otherwise a later request for
+            // that same size would look already applied and skip the re-mode.
+            self.mode_px = (0, 0);
+            // After `applySettings:` macOS can keep the display on another
+            // mode instead of the one applied: it stores a preferred mode per
+            // display and restores it whenever the new mode list still has
+            // it. That list holds more than the mode asked for (for 1920x1080
+            // points it also has 960x540 points at 1920x1080 pixels), so a
+            // display created at 960x540 points stayed there for a 1x
+            // 1920x1080 client. Selecting the mode explicitly replaces the
+            // stored one.
+            // Plain 1:1 displays too: a multi-monitor extra display created at
+            // 1280x720 stayed there when re-moded to 1366x768 (live
+            // 2026-11-25), the larger mode's list still holding 1280x720.
+            let mut taken = self.take_mode(mode_w, mode_h);
+            if !taken {
+                taken = self.select_mode(mode_w, mode_h);
+            }
+            if !taken {
+                // The caller keeps serving from the display's current mode,
+                // so report where it really is.
+                let b = CGDisplay::new(self.display_id).bounds();
+                self.origin_pts = (b.origin.x, b.origin.y);
+                self.size_pts = (b.size.width, b.size.height);
+                return Err(anyhow!(
+                    "virtual display didn't take the mode for {mode_w}x{mode_h} points"
+                ));
+            }
+            let (mode_w, quiet) = self.fit_small_one_to_one(mode_w, mode_h);
+            self.mode_px = (width, height);
+            self.ui_scale = ui_scale;
+            self.record_scale(mode_w, quiet);
+            Ok(())
+        }
 
-            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        /// Try to put the display on `mode_w × mode_h` points (2x-backed on a
+        /// HiDPI display). Also true when macOS chose the 1:1 duplicate for
+        /// pixel density, which `record_scale` reports, as before. Never
+        /// fails outright: a request that errors or times out just didn't
+        /// take. Refreshes the cached bounds.
+        fn take_mode(&mut self, mode_w: u32, mode_h: u32) -> bool {
+            match self.apply_and_wait(mode_w, mode_h) {
+                Ok(landed) => matches!(landed, Landed::Exact | Landed::OneToOne),
+                Err(e) => {
+                    tracing::info!(
+                        points = ?(mode_w, mode_h),
+                        error = %format!("{e:#}"),
+                        "virtual display: mode didn't take"
+                    );
+                    false
+                }
+            }
+        }
+
+        /// After `mode_w × mode_h` points was applied but macOS kept another
+        /// mode, select it from the display's mode list: the 2x-backed one on
+        /// a HiDPI display, the 1:1 one otherwise. False when it isn't listed
+        /// or didn't land.
+        fn select_mode(&mut self, mode_w: u32, mode_h: u32) -> bool {
+            let before = CGDisplay::new(self.display_id).bounds().size;
+            let before = (before.width as u32, before.height as u32);
+            let pixel_w = if self.hidpi { 2 * mode_w } else { mode_w };
+            let landed = select_mode_out_of_process(self.display_id, mode_w, mode_h, pixel_w)
+                .and_then(|listed| {
+                    if !listed {
+                        return Err(anyhow!("the display doesn't list that mode"));
+                    }
+                    self.wait_landed(before, mode_w, mode_h)
+                });
+            match landed {
+                Ok(landed) => {
+                    tracing::info!(
+                        points = ?(mode_w, mode_h),
+                        pixel_w,
+                        ?landed,
+                        "virtual display kept its previous mode — selected the mode from its list"
+                    );
+                    matches!(landed, Landed::Exact)
+                }
+                Err(e) => {
+                    tracing::info!(
+                        points = ?(mode_w, mode_h),
+                        error = %format!("{e:#}"),
+                        "virtual display: selecting the mode from its list didn't work"
+                    );
+                    false
+                }
+            }
+        }
+
+        /// Apply one mode and wait (up to 3 s) for the WindowServer to show
+        /// it, reporting what it landed on. Refreshes the cached bounds.
+        fn apply_and_wait(&mut self, mode_w: u32, mode_h: u32) -> Result<Landed> {
+            let before = CGDisplay::new(self.display_id).bounds().size;
+            let before = (before.width as u32, before.height as u32);
+            self.handle
+                .as_ref()
+                .context("virtual display handle released")?
+                .apply_mode(mode_w, mode_h, 60, self.hidpi)
+                .context("re-applying virtual display mode")?;
+            self.wait_landed(before, mode_w, mode_h)
+        }
+
+        /// Wait (up to 3 s) for the WindowServer to show a just-applied
+        /// `mode_w × mode_h`-point mode, reporting what it landed on.
+        /// Refreshes the cached bounds.
+        fn wait_landed(&mut self, before: (u32, u32), mode_w: u32, mode_h: u32) -> Result<Landed> {
+            let start = std::time::Instant::now();
+            let deadline = start + Duration::from_secs(3);
             loop {
                 let bounds = CGDisplay::new(self.display_id).bounds();
-                if bounds.size.width as u32 == width && bounds.size.height as u32 == height {
+                let (bw, bh) = (bounds.size.width as u32, bounds.size.height as u32);
+                let landed = classify_landing(
+                    self.hidpi,
+                    (mode_w, mode_h),
+                    (bw, bh),
+                    self.pixel_width(),
+                    (bw, bh) != before,
+                    start.elapsed() >= SETTLE,
+                );
+                if let Some(landed) = landed {
                     self.origin_pts = (bounds.origin.x, bounds.origin.y);
                     self.size_pts = (bounds.size.width, bounds.size.height);
-                    return Ok(());
+                    return Ok(landed);
                 }
                 if std::time::Instant::now() >= deadline {
                     return Err(anyhow!(
                         "virtual display mode applied but CGDisplayBounds still reports \
-                         {}x{} (expected {width}x{height}) after 3s — WindowServer hasn't \
+                         {}x{} (expected {mode_w}x{mode_h}) after 3s — WindowServer hasn't \
                          picked up the new mode",
                         bounds.size.width,
                         bounds.size.height,
@@ -329,7 +1538,7 @@ mod macos {
                 self.primary_old_origin.0,
                 self.primary_old_origin.1,
             );
-            let vd = CGDisplay::new(self.virtual_id);
+            let vd = CGDisplay::new(super::current_id(self.virtual_id));
             let _ = vd.configure_display_origin(
                 &config,
                 self.virtual_old_origin.0,
@@ -496,7 +1705,13 @@ mod macos {
                 detached_count = self.detached.len(),
                 "DetachedPrimary::drop running — re-enabling physical displays"
             );
-            let any = CGDisplay::new(self.virtual_id);
+            // A reconfiguration while the displays sleep fails with CGError
+            // 1014. Start waking them without waiting: this runs on the
+            // session watcher, and the re-enable below retries with a backoff.
+            if super::any_display_asleep() {
+                super::wake_display();
+            }
+            let any = CGDisplay::new(super::current_id(self.virtual_id));
 
             // Two transactions: re-enable in tx 1, reposition in tx 2.
             // Mixing both in a single transaction trips CGError 1001
@@ -545,6 +1760,7 @@ mod macos {
                     Err(e) => {
                         tracing::warn!(attempt, "enable-tx complete failed (CGError {e})");
                         if attempt < MAX_ENABLE_ATTEMPTS {
+                            super::wake_display();
                             std::thread::sleep(ENABLE_RETRY_BACKOFF);
                         }
                     }
@@ -584,7 +1800,7 @@ mod macos {
             for (id, origin) in &self.detached {
                 let _ = CGDisplay::new(*id).configure_display_origin(&config, origin.0, origin.1);
             }
-            let _ = CGDisplay::new(self.virtual_id).configure_display_origin(
+            let _ = CGDisplay::new(super::current_id(self.virtual_id)).configure_display_origin(
                 &config,
                 self.virtual_old_origin.0,
                 self.virtual_old_origin.1,
@@ -684,7 +1900,6 @@ mod macos {
                 vd_bounds.origin.x.round() as i32,
                 vd_bounds.origin.y.round() as i32,
             );
-            let vd_width = vd_bounds.size.width.round() as i32;
 
             let actives = CGDisplay::active_displays()
                 .map_err(|e| anyhow!("CGGetActiveDisplayList: CGError {e}"))?;
@@ -732,16 +1947,14 @@ mod macos {
                 .map_err(|e| anyhow!("CGBeginDisplayConfiguration (move-tx): CGError {e}"))?;
             vd.configure_display_origin(&config, 0, 0)
                 .map_err(|e| anyhow!("CGConfigureDisplayOrigin(vd, 0, 0): CGError {e}"))?;
-            let mut x_off = vd_width;
-            for (id, _) in &targets {
-                let d = CGDisplay::new(*id);
-                if d.is_active() {
-                    d.configure_display_origin(&config, x_off, 0).map_err(|e| {
-                        anyhow!("CGConfigureDisplayOrigin(physical {id}, {x_off}, 0): CGError {e}")
-                    })?;
-                    x_off += d.bounds().size.width.round() as i32;
-                }
-            }
+            configure_physicals_aside(
+                &config,
+                virtual_display_id,
+                targets
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .filter(|id| CGDisplay::new(*id).is_active()),
+            )?;
             any.complete_configuration(&config, CGConfigureOption::ConfigureForSession)
                 .map_err(|e| anyhow!("CGCompleteDisplayConfiguration (move-tx): CGError {e}"))?;
 
@@ -842,6 +2055,15 @@ mod macos {
             }
             failed
         }
+
+        /// Re-places the captured panels for the virtual display's current
+        /// width after a live re-mode (see `reposition_physicals_aside`).
+        /// Call before `reassert_blanking`: a move is a reconfiguration, which
+        /// resets the gamma.
+        pub fn reposition_aside(&self) -> Result<bool> {
+            let ids: Vec<u32> = self.captured.iter().map(|(id, _)| *id).collect();
+            reposition_physicals_aside(super::current_id(self.virtual_id), &ids)
+        }
     }
 
     impl Drop for CapturedPrimary {
@@ -875,7 +2097,7 @@ mod macos {
             std::thread::sleep(TX_SETTLE);
 
             // Best-effort restore of the pre-install origins.
-            let any = CGDisplay::new(self.virtual_id);
+            let any = CGDisplay::new(super::current_id(self.virtual_id));
             let config = match any.begin_configuration() {
                 Ok(c) => c,
                 Err(e) => {
@@ -889,7 +2111,7 @@ mod macos {
             for (id, origin) in &self.captured {
                 let _ = CGDisplay::new(*id).configure_display_origin(&config, origin.0, origin.1);
             }
-            let _ = CGDisplay::new(self.virtual_id).configure_display_origin(
+            let _ = CGDisplay::new(super::current_id(self.virtual_id)).configure_display_origin(
                 &config,
                 self.virtual_old_origin.0,
                 self.virtual_old_origin.1,
@@ -972,6 +2194,10 @@ mod macos {
         /// shows the desktop again between sessions. Empty on hardware where
         /// the vd extends rather than mirrors.
         broke_mirror: Vec<u32>,
+        /// Physical displays `install` moved aside of the vd (the
+        /// mirror-break displace, or the vd-as-main arrangement), which a live
+        /// re-mode re-places for the new width. Empty when nothing was moved.
+        aside: Vec<u32>,
     }
 
     /// Whether `--shield-primary` should keep the PHYSICAL panel as the system
@@ -1048,7 +2274,6 @@ mod macos {
                 vd_bounds.origin.x.round() as i32,
                 vd_bounds.origin.y.round() as i32,
             );
-            let vd_width = vd_bounds.size.width.round() as i32;
 
             let actives = CGDisplay::active_displays()
                 .map_err(|e| anyhow!("CGGetActiveDisplayList: CGError {e}"))?;
@@ -1188,7 +2413,7 @@ mod macos {
                 // to sweep those windows onto the vd, but with both displays at
                 // IDENTICAL bounds "move to the vd's top-left" is also inside the
                 // physical, so macOS keeps the window there and the sweep is a
-                // no-op. Moving the physical aside (x = vd_width) gives the vd
+                // no-op. Moving the physical aside (above it, `aside_origins`) gives the vd
                 // sole ownership of (0,0): the windows travel with the physical,
                 // land off the vd, and the gather then relocates them onto the vd
                 // unambiguously — exactly how the keep_physical_main=false
@@ -1218,17 +2443,13 @@ mod macos {
                     // Pin the vd at (0,0) so it owns the origin the client sees…
                     vd.configure_display_origin(&config, 0, 0)
                         .map_err(|e| anyhow!("CGConfigureDisplayOrigin(vd, 0, 0): CGError {e}"))?;
-                    // …and push each unmirrored physical to the right of it.
-                    let mut x_off = vd_width;
-                    for id in &broke_mirror {
-                        let d = CGDisplay::new(*id);
-                        d.configure_display_origin(&config, x_off, 0).map_err(|e| {
-                            anyhow!(
-                                "CGConfigureDisplayOrigin(physical {id}, {x_off}, 0): CGError {e}"
-                            )
-                        })?;
-                        x_off += d.bounds().size.width.round().max(1.0) as i32;
-                    }
+                    // …and move each unmirrored physical above it,
+                    // off every edge the Dock can use.
+                    configure_physicals_aside(
+                        &config,
+                        virtual_display_id,
+                        broke_mirror.iter().copied(),
+                    )?;
                     // ConfigureForSession, NOT ForAppOnly — the #161/#162 lesson
                     // replayed on this path, from a live re-strand (2026-07-22):
                     // with ForAppOnly the WindowServer's session store never
@@ -1407,18 +2628,14 @@ mod macos {
                     })?;
                     vd.configure_display_origin(&config, 0, 0)
                         .map_err(|e| anyhow!("CGConfigureDisplayOrigin(vd, 0, 0): CGError {e}"))?;
-                    let mut x_off = vd_width;
-                    for (id, _) in &targets {
-                        let d = CGDisplay::new(*id);
-                        if d.is_active() {
-                            d.configure_display_origin(&config, x_off, 0).map_err(|e| {
-                                anyhow!(
-                                    "CGConfigureDisplayOrigin(physical {id}, {x_off}, 0): CGError {e}"
-                                )
-                            })?;
-                            x_off += d.bounds().size.width.round() as i32;
-                        }
-                    }
+                    configure_physicals_aside(
+                        &config,
+                        virtual_display_id,
+                        targets
+                            .iter()
+                            .map(|(id, _)| *id)
+                            .filter(|id| CGDisplay::new(*id).is_active()),
+                    )?;
                     any.complete_configuration(&config, CGConfigureOption::ConfigureForSession)
                         .map_err(|e| {
                             anyhow!("CGCompleteDisplayConfiguration (move-tx): CGError {e}")
@@ -1498,12 +2715,26 @@ mod macos {
                 });
             }
 
+            // What install moved aside: every active shielded panel when the vd
+            // was made main, else only the panels the displace moved.
+            let aside: Vec<u32> = if !keep_physical_main {
+                targets
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .filter(|id| CGDisplay::new(*id).is_active())
+                    .collect()
+            } else if displaced {
+                broke_mirror.clone()
+            } else {
+                Vec::new()
+            };
             Ok(Self {
                 virtual_id: virtual_display_id,
                 virtual_old_origin,
                 shielded: targets,
                 moved_arrangement: !keep_physical_main,
                 broke_mirror,
+                aside,
             })
         }
 
@@ -1527,13 +2758,21 @@ mod macos {
         /// Always returns 0 (nothing to report synchronously); failures are
         /// logged from the thread.
         pub fn reassert_blanking(&self) -> usize {
-            let vd = self.virtual_id;
+            let vd = super::current_id(self.virtual_id);
             std::thread::spawn(move || {
                 if let Err(e) = crate::shield::show(&[vd]) {
                     tracing::warn!("could not re-fit shields after a display change: {e:#}");
                 }
             });
             0
+        }
+
+        /// Re-places the panels `install` moved aside for the virtual
+        /// display's current width after a live re-mode (see
+        /// `reposition_physicals_aside`). A no-op in the default
+        /// keep-physical-main mode on hardware where nothing was displaced.
+        pub fn reposition_aside(&self) -> Result<bool> {
+            reposition_physicals_aside(super::current_id(self.virtual_id), &self.aside)
         }
     }
 
@@ -1559,7 +2798,7 @@ mod macos {
             // process EXIT — a clean disconnect keeps the process alive, so we
             // must re-mirror explicitly here or the built-in is left a separate,
             // empty extended desktop.
-            remirror_onto_vd(self.virtual_id, &self.broke_mirror);
+            remirror_onto_vd(super::current_id(self.virtual_id), &self.broke_mirror);
 
             // In keep-physical-main mode `install` never moved the arrangement,
             // so there is nothing to restore — lowering the shields (and any
@@ -1569,7 +2808,7 @@ mod macos {
                 return;
             }
 
-            let any = CGDisplay::new(self.virtual_id);
+            let any = CGDisplay::new(super::current_id(self.virtual_id));
             let config = match any.begin_configuration() {
                 Ok(c) => c,
                 Err(e) => {
@@ -1583,7 +2822,7 @@ mod macos {
             for (id, origin) in &self.shielded {
                 let _ = CGDisplay::new(*id).configure_display_origin(&config, origin.0, origin.1);
             }
-            let _ = CGDisplay::new(self.virtual_id).configure_display_origin(
+            let _ = CGDisplay::new(super::current_id(self.virtual_id)).configure_display_origin(
                 &config,
                 self.virtual_old_origin.0,
                 self.virtual_old_origin.1,
@@ -1618,31 +2857,86 @@ mod stub {
         false
     }
 
+    pub fn arrange_displays_for_session(_origins: &[(u32, i32, i32)]) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn arrange_displays(_origins: &[(u32, i32, i32)]) -> Result<()> {
+        Err(anyhow!("virtual display is macOS-only"))
+    }
+
+    pub fn online_display_ids() -> Vec<u32> {
+        Vec::new()
+    }
+
+    pub fn right_edge_excluding(_exclude: &[u32]) -> f64 {
+        0.0
+    }
+
     /// No screen-lock concept off macOS — definitively not locked, not
     /// "unknown" (there's nothing to fail to look up).
     pub fn screen_is_locked() -> Option<bool> {
         Some(false)
     }
 
+    /// No virtual display off macOS.
+    pub fn is_hidpi_virtual_display(_display_id: u32) -> bool {
+        false
+    }
+
     pub struct VirtualDisplay;
 
     impl VirtualDisplay {
-        pub fn new(_width: u32, _height: u32, _refresh_hz: u32) -> Result<Self> {
+        pub fn new(
+            _width: u32,
+            _height: u32,
+            _refresh_hz: u32,
+            _hidpi: bool,
+            _ui_scale: u32,
+        ) -> Result<Self> {
             Err(anyhow!(
                 "virtual display is macOS-only — this binary was built for a \
                  different target"
             ))
         }
+        #[allow(clippy::too_many_arguments)]
+        pub fn new_with_identity(
+            _width: u32,
+            _height: u32,
+            _refresh_hz: u32,
+            _hidpi: bool,
+            _ui_scale: u32,
+            _serial: u32,
+            _product: Option<u32>,
+        ) -> Result<Self> {
+            Err(anyhow!("virtual display is macOS-only"))
+        }
         pub fn display_id(&self) -> u32 {
             0
         }
+        pub fn refresh_id(&mut self) -> Option<u32> {
+            None
+        }
+        pub fn ensure_live(&mut self) -> Result<bool> {
+            Err(anyhow!("virtual display is macOS-only"))
+        }
+        pub fn recreate(&mut self) -> Result<()> {
+            Err(anyhow!("virtual display is macOS-only"))
+        }
+        pub fn refresh_bounds(&mut self) {}
         pub fn origin_pts(&self) -> (f64, f64) {
             (0.0, 0.0)
         }
         pub fn size_pts(&self) -> (f64, f64) {
             (0.0, 0.0)
         }
-        pub fn resize(&mut self, _width: u32, _height: u32) -> Result<()> {
+        pub fn mode_px(&self) -> (u32, u32) {
+            (0, 0)
+        }
+        pub fn ui_scale(&self) -> u32 {
+            1
+        }
+        pub fn resize(&mut self, _width: u32, _height: u32, _ui_scale: u32) -> Result<()> {
             Err(anyhow!("virtual display is macOS-only"))
         }
         pub fn reanchor_as_main(&mut self) -> Result<bool> {
@@ -1675,6 +2969,9 @@ mod stub {
         pub fn reassert_blanking(&self) -> usize {
             0
         }
+        pub fn reposition_aside(&self) -> Result<bool> {
+            Ok(false)
+        }
     }
 
     pub struct ShieldedPrimary;
@@ -1686,5 +2983,515 @@ mod stub {
         pub fn reassert_blanking(&self) -> usize {
             0
         }
+        pub fn reposition_aside(&self) -> Result<bool> {
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aside_origins_keep_dock_edges_and_corners_of_the_virtual_display_free() {
+        // Nothing may sit beside or below the virtual display (0,0)-(vd_w,1084):
+        // that would take a Dock edge. Only the first panel may touch it, and
+        // only along the top edge; a narrower one must leave both top corners
+        // free (a touched corner kills its hot corner).
+        let vd_w = 1728;
+        let below_top = |y: i32, h: i32| y + h <= 0;
+
+        // Narrower panel (the lid-open MacBook Air): centered, corners free.
+        let one = aside_origins(vd_w, &[(1, 1440, 900)]);
+        assert_eq!(one, vec![(1, 144, -900)]);
+
+        // A stack: only the first touches the virtual display, each later one
+        // sits on top of the previous one, overlapping it so they connect.
+        let panels = [(1, 1440, 900), (7, 3840, 2160), (9, 0, 0)];
+        let placed = aside_origins(vd_w, &panels);
+        let (_, x0, y0) = placed[0];
+        assert!(
+            x0 > 0 && x0 + 1440 < vd_w,
+            "first panel covers a top corner"
+        );
+        for i in 0..placed.len() {
+            let (_, x, y) = placed[i];
+            let (w, h) = (panels[i].1.max(1), panels[i].2.max(1));
+            assert!(below_top(y, h), "panel {i} reaches below the top edge");
+            if i > 0 {
+                let (_, px, py) = placed[i - 1];
+                let pw = panels[i - 1].1.max(1);
+                assert_eq!(y + h, py, "panel {i} doesn't sit on the one below");
+                assert!(
+                    x < px + pw && px < x + w,
+                    "panel {i} doesn't overlap the one below"
+                );
+            }
+        }
+        assert_eq!(y0, -900);
+
+        // Too wide to center without covering both top corners: diagonal,
+        // touching only the top-left corner.
+        assert_eq!(
+            aside_origins(vd_w, &[(1, 2560, 1440)]),
+            vec![(1, -2560, -1440)]
+        );
+        assert_eq!(
+            aside_origins(vd_w, &[(1, vd_w, 900)]),
+            vec![(1, -vd_w, -900)]
+        );
+    }
+
+    #[test]
+    fn only_a_2x_client_gets_hidpi() {
+        assert!(!scale_wants_hidpi(0)); // not announced
+        assert!(!scale_wants_hidpi(100)); // Windows App, Retina off
+        assert!(!scale_wants_hidpi(175)); // macOS has no fractional scaling
+        assert!(scale_wants_hidpi(200)); // Windows App, Retina on
+        assert!(scale_wants_hidpi(300));
+    }
+
+    #[test]
+    fn auto_policy_follows_the_announced_scale() {
+        use std::sync::{atomic::AtomicU32, Arc};
+        let scale = Arc::new(AtomicU32::new(100));
+        let policy = HidpiPolicy::Auto(scale.clone());
+        assert!(policy.capable());
+        assert_eq!(policy.ui_scale(), 1);
+        scale.store(200, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(policy.ui_scale(), 2);
+        assert!(!HidpiPolicy::Off.capable());
+        assert_eq!(HidpiPolicy::Off.ui_scale(), 1);
+        assert!(HidpiPolicy::On.capable());
+        assert_eq!(HidpiPolicy::On.ui_scale(), 2);
+    }
+
+    #[test]
+    fn a_mid_session_scale_change_switches_the_ui_scale() {
+        use std::sync::{atomic::AtomicU32, Arc};
+        let policy = HidpiPolicy::Auto(Arc::new(AtomicU32::new(200)));
+        // Window moved from the Retina panel to a 1x monitor.
+        assert!(policy.observe_client_scale(Some(100)));
+        assert_eq!(policy.ui_scale(), 1);
+        // Same scale again, or no scale in the layout: nothing to re-mode.
+        assert!(!policy.observe_client_scale(Some(100)));
+        assert!(!policy.observe_client_scale(None));
+        assert_eq!(policy.ui_scale(), 1);
+        // And back to the Retina panel.
+        assert!(policy.observe_client_scale(Some(200)));
+        assert_eq!(policy.ui_scale(), 2);
+        // A fixed policy ignores the client.
+        assert!(!HidpiPolicy::On.observe_client_scale(Some(100)));
+        assert_eq!(HidpiPolicy::On.ui_scale(), 2);
+    }
+
+    /// Live check of the HiDPI re-mode rules against the real WindowServer.
+    /// Creates (and destroys) a virtual display under a test-only identity,
+    /// so it can't disturb a running macrdp:
+    ///   cargo test --release hidpi_switching_live -- --ignored --nocapture
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates a real virtual display"]
+    fn hidpi_switching_live() {
+        let mut vd = VirtualDisplay::new(3456, 2170, 60, true, 2).unwrap();
+        let id = vd.display_id();
+        let state = |vd: &VirtualDisplay| (vd.size_pts(), is_hidpi_virtual_display(id));
+        assert_eq!(state(&vd), ((1728.0, 1085.0), true), "created HiDPI");
+        // Retina client at 3456x2168: 1728x1084 points.
+        vd.resize(3456, 2168, 2).unwrap();
+        assert_eq!(state(&vd), ((1728.0, 1084.0), true), "2x client");
+        // 1x client at 1728x1084: the same 1728x1084-point HiDPI mode,
+        // captured at the session size. No scale switch.
+        vd.resize(1728, 1084, 1).unwrap();
+        assert_eq!(state(&vd), ((1728.0, 1084.0), true), "1x client");
+        assert_eq!(vd.ui_scale(), 1);
+        // A live resize down and back up while staying HiDPI: the second
+        // step is where the half-size variant can appear.
+        vd.resize(1728, 1084, 2).unwrap();
+        assert_eq!(state(&vd), ((864.0, 542.0), true), "small HiDPI");
+        vd.resize(3456, 2168, 2).unwrap();
+        assert_eq!(state(&vd), ((1728.0, 1084.0), true), "large HiDPI again");
+        // A 1x client at another size.
+        vd.resize(1440, 900, 1).unwrap();
+        assert_eq!(state(&vd), ((1440.0, 900.0), true), "1x client at 1440x900");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_small_size_left_at_one_to_one_asks_for_half_the_points() {
+        use macos::session_size_one_to_one_mode as fit;
+        // The iPhone: 952x510 at 1x landed on 1904x1020 points at 1:1; half
+        // the points lands on the 1:1 duplicate at 952x510.
+        assert_eq!(fit(true, (952, 510), (1904, 1020)), Some((476, 255)));
+        // An odd size rounds up, so the display covers the session.
+        assert_eq!(fit(true, (952, 509), (1904, 1018)), Some((476, 255)));
+        // Landed where asked (scaled, or the half-size variant): nothing to do.
+        assert_eq!(fit(true, (952, 509), (952, 509)), None);
+        assert_eq!(fit(true, (952, 510), (476, 255)), None);
+        // Not a HiDPI display: 1:1 is what it was asked for.
+        assert_eq!(fit(false, (952, 509), (1904, 1018)), None);
+    }
+
+    /// The iPhone's 1x 952x510 session: macOS won't scale 952 points, so the
+    /// display runs 1:1 at 952x510 points instead of the blurry 1:1 duplicate
+    /// at twice that. Creates a display, so run it only on a Mac nobody is
+    /// connected to:
+    /// `cargo test --release small_one_x_client_live -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates a real virtual display"]
+    fn small_one_x_client_live() {
+        let mut vd = VirtualDisplay::new(3456, 2168, 60, true, 2).unwrap();
+        let id = vd.display_id();
+        vd.resize(952, 510, 1).unwrap();
+        eprintln!(
+            "952x510 at 1x: points={:?} hidpi={}",
+            vd.size_pts(),
+            is_hidpi_virtual_display(id)
+        );
+        assert_eq!(vd.size_pts(), (952.0, 510.0), "1:1 at the session size");
+        assert!(!is_hidpi_virtual_display(id));
+        // Back to the Mac's own Retina session.
+        vd.resize(3456, 2168, 2).unwrap();
+        assert_eq!(vd.size_pts(), (1728.0, 1084.0));
+        assert!(is_hidpi_virtual_display(id));
+    }
+
+    /// clintcan's case from the mini: a display created at 960x540 points
+    /// (1920x1080 pixels) re-moded for a 1x client at 1920x1080. Checks the
+    /// real backing size, which `CGDisplayBounds` can't show. Creates a
+    /// display, so run it only on a Mac nobody is connected to:
+    /// `cargo test --release one_x_1080p_live -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn one_x_1080p_live() {
+        use core_graphics::display::CGDisplay;
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("info")
+            .with_test_writer()
+            .try_init();
+        let mut vd = VirtualDisplay::new(1920, 1080, 60, true, 2).unwrap();
+        let id = vd.display_id();
+        let mode = |id| {
+            CGDisplay::new(id)
+                .display_mode()
+                .map(|m| (m.width(), m.height(), m.pixel_width(), m.pixel_height()))
+        };
+        println!(
+            "created: {:?} hidpi={}",
+            mode(id),
+            is_hidpi_virtual_display(id)
+        );
+        vd.resize(1920, 1080, 1).unwrap();
+        println!(
+            "1x 1920x1080: {:?} hidpi={}",
+            mode(id),
+            is_hidpi_virtual_display(id)
+        );
+        assert_eq!(vd.size_pts(), (1920.0, 1080.0));
+        // Whatever route took, the registry must match the real pixels.
+        let px = mode(id).map(|m| m.2);
+        assert_eq!(is_hidpi_virtual_display(id), px == Some(3840));
+        vd.resize(1920, 1080, 2).unwrap();
+        println!(
+            "2x 1920x1080: {:?} hidpi={}",
+            mode(id),
+            is_hidpi_virtual_display(id)
+        );
+        println!("points {:?}", vd.size_pts());
+        assert_eq!(vd.size_pts(), (960.0, 540.0));
+        assert_eq!(
+            is_hidpi_virtual_display(id),
+            mode(id).map(|m| m.2) == Some(1920)
+        );
+        // Re-modes after that: a Retina client, then 1x at another size.
+        for (w, h, scale) in [(3456, 2168, 2), (1440, 900, 1), (1920, 1080, 1)] {
+            vd.resize(w, h, scale).unwrap();
+            println!(
+                "{w}x{h}@{scale}: {:?} points {:?} hidpi={}",
+                mode(id),
+                vd.size_pts(),
+                is_hidpi_virtual_display(id)
+            );
+            assert_eq!(vd.size_pts().0 as u32, w / scale);
+            let px = mode(id).map(|m| m.2);
+            assert_eq!(
+                is_hidpi_virtual_display(id),
+                px == Some(u64::from(2 * (w / scale)))
+            );
+        }
+    }
+
+    /// Not a test: the helper process `select_mode_out_of_process` starts
+    /// when the caller is a test binary. Does nothing unless asked to.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn select_mode_helper() {
+        if let Ok(spec) = std::env::var(macos::TEST_SELECT_MODE_ENV) {
+            std::process::exit(run_select_mode_helper(&spec));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn landing_uses_the_pixel_width_when_there_is_one() {
+        use macos::{classify_landing as c, Landed as L};
+        let m = (1920, 1080);
+        // Right points at 2x pixels: taken at once.
+        assert!(matches!(
+            c(true, m, m, Some(3840), false, false),
+            Some(L::Exact)
+        ));
+        // Right points at 1:1: only after the settle, never as Exact.
+        assert!(c(true, m, m, Some(1920), true, false).is_none());
+        assert!(matches!(
+            c(true, m, m, Some(1920), true, true),
+            Some(L::Unscaled)
+        ));
+        // No pixel reading: the old mode can't count as the new one.
+        assert!(c(true, m, m, None, false, false).is_none());
+        assert!(matches!(c(true, m, m, None, false, true), Some(L::Exact)));
+        // The variants, once the bounds moved or after the settle.
+        assert!(c(true, m, (960, 540), Some(1920), false, false).is_none());
+        assert!(matches!(
+            c(true, m, (960, 540), Some(1920), true, false),
+            Some(L::HalfVariant)
+        ));
+        assert!(matches!(
+            c(true, m, (3840, 2160), None, false, true),
+            Some(L::OneToOne)
+        ));
+        // A size that is none of these keeps waiting.
+        assert!(c(true, (1728, 972), (960, 540), Some(1920), true, true).is_none());
+        // Not HiDPI: points are pixels.
+        assert!(matches!(
+            c(false, m, m, Some(1920), false, false),
+            Some(L::Exact)
+        ));
+    }
+
+    #[test]
+    fn the_panel_keeps_the_configured_shape() {
+        // Before it's set, a display's panel follows its creation size.
+        // (The one global: no other test sets it.)
+        assert!(PANEL_SIZE_PX.get().is_none());
+        assert_eq!(panel_basis(1170, 2532), (1170, 2532));
+        // Once set (to VD_WIDTH x VD_HEIGHT), a portrait creation size from
+        // the last session doesn't change the panel's shape.
+        set_panel_size_px(1920, 1080);
+        assert_eq!(panel_basis(1170, 2532), (1920, 1080));
+        set_panel_size_px(800, 600); // only the first call counts
+        assert_eq!(panel_basis(3456, 2168), (1920, 1080));
+    }
+
+    #[test]
+    fn panel_size_is_the_cosmetic_label_without_hidpi() {
+        assert_eq!(panel_size_mm(3456, 2168, false), (600.0, 338.0));
+    }
+
+    #[test]
+    fn hidpi_panel_keeps_common_retina_widths_in_the_scaled_band() {
+        let (w_mm, h_mm) = panel_size_mm(3456, 2168, true);
+        let ppi = |px: u32| f64::from(px) / (w_mm / 25.4);
+        // The band macOS selected the scaled mode in, measured on 26.6.
+        for px in [1440, 2560, 2880, 3024, 3456, 3840] {
+            assert!(
+                (155.0..=460.0).contains(&ppi(px)),
+                "{px} px -> {} PPI",
+                ppi(px)
+            );
+        }
+        // Fixed width (it can't change after creation), aspect follows.
+        assert_eq!(panel_size_mm(1920, 1080, true).0, w_mm);
+        assert!((h_mm / w_mm - 2168.0 / 3456.0).abs() < 1e-9);
+    }
+
+    const OURS: DisplayIdentity = DisplayIdentity {
+        vendor: VENDOR_ID,
+        serial: 4242,
+    };
+    const PANEL: DisplayIdentity = DisplayIdentity {
+        vendor: 0x610,
+        serial: 0,
+    };
+    const SESSION: (u32, u32) = (3024, 1898);
+
+    fn online(id: u32, identity: DisplayIdentity) -> OnlineDisplay {
+        OnlineDisplay {
+            id,
+            identity,
+            builtin: identity == PANEL,
+            size_px: if identity == PANEL {
+                (3024, 1964)
+            } else {
+                SESSION
+            },
+        }
+    }
+
+    fn pick(cached: u32, live: u32, online: &[OnlineDisplay]) -> Option<u32> {
+        pick_display_id(cached, live, online, OURS, SESSION)
+    }
+
+    /// Live: the stable identity is reused across starts, and a second display
+    /// while the first holds it falls back to the pid. Creates real displays.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "creates real virtual displays"]
+    fn stable_identity_is_reused_and_falls_back_live() {
+        let pid = std::process::id();
+        let stable = stable_serial(unsafe { libc::getuid() });
+        let first = VirtualDisplay::new(1280, 720, 60, false, 1).expect("first display");
+        assert_eq!(
+            first.serial(),
+            stable,
+            "the first display takes the stable identity"
+        );
+        let second = VirtualDisplay::new(1280, 720, 60, false, 1).expect("second display");
+        assert_eq!(
+            second.serial(),
+            pid,
+            "a second display while the first lives falls back to the pid"
+        );
+        drop(second);
+        drop(first);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let again = VirtualDisplay::new(1280, 720, 60, false, 1).expect("display after a restart");
+        assert_eq!(again.serial(), stable, "the stable identity is free again");
+    }
+
+    #[test]
+    fn the_stable_serial_is_per_user_and_never_a_pid() {
+        assert_eq!(stable_serial(501), stable_serial(501));
+        assert_ne!(stable_serial(501), stable_serial(502));
+        // Above every macOS pid (at most 99 999), so the pid fallback never
+        // collides with another user's stable identity.
+        assert!(stable_serial(0) > 99_999);
+        // Below 2^24: extra displays put their index in the top byte.
+        assert!(stable_serial(u32::MAX) < 1 << 24);
+    }
+
+    #[test]
+    fn the_stable_serial_is_tried_before_the_pid() {
+        assert_eq!(serial_candidates(501, 4242), [stable_serial(501), 4242]);
+    }
+
+    #[test]
+    fn keeps_the_cached_id_while_it_is_ours() {
+        let online = [online(1, PANEL), online(17, OURS)];
+        assert_eq!(pick(17, 17, &online), Some(17));
+    }
+
+    #[test]
+    fn follows_the_live_id_after_re_registration() {
+        let online = [online(1, PANEL), online(21, OURS)];
+        assert_eq!(pick(17, 21, &online), Some(21));
+    }
+
+    #[test]
+    fn finds_the_display_by_identity_when_the_live_id_is_stale() {
+        let online = [online(1, PANEL), online(23, OURS)];
+        assert_eq!(pick(22, 22, &online), Some(23));
+    }
+
+    #[test]
+    fn a_reused_id_belonging_to_another_display_is_not_ours() {
+        let other = DisplayIdentity { serial: 7, ..OURS };
+        let online = [online(17, other), online(21, OURS)];
+        assert_eq!(pick(17, 17, &online), Some(21));
+    }
+
+    #[test]
+    fn keeps_an_online_cached_id_whose_identity_reads_differently() {
+        let odd = DisplayIdentity {
+            vendor: 0x756e6b6e,
+            serial: 99,
+        };
+        let online = [online(29, odd)];
+        assert_eq!(pick(29, 29, &online), Some(29));
+    }
+
+    #[test]
+    fn reports_a_display_that_is_gone() {
+        let online = [online(1, PANEL)];
+        assert_eq!(pick(17, 17, &online), None);
+        assert_eq!(pick(17, 0, &[]), None);
+    }
+
+    /// The reopen after SCK stopped the capture has no live id, only the cached one.
+    #[test]
+    fn a_reregistered_virtual_display_is_found_by_vendor_then_by_size() {
+        const ODD: DisplayIdentity = DisplayIdentity {
+            vendor: 1,
+            serial: 1,
+        };
+        let same = [online(22, OURS)];
+        assert_eq!(pick(22, 0, &same), Some(22));
+        let by_vendor = [online(1, PANEL), online(23, OURS)];
+        assert_eq!(pick(22, 0, &by_vendor), Some(23));
+        let by_size = [
+            OnlineDisplay {
+                size_px: SESSION,
+                ..online(1, PANEL)
+            },
+            online(23, ODD),
+        ];
+        assert_eq!(pick(22, 0, &by_size), Some(23));
+        let ambiguous = [online(23, ODD), online(24, ODD)];
+        assert_eq!(pick(22, 0, &ambiguous), None);
+        let gone = [online(1, PANEL)];
+        assert_eq!(pick(22, 0, &gone), None);
+    }
+
+    #[test]
+    fn another_macrdp_display_of_the_session_size_is_not_taken() {
+        let other = DisplayIdentity { serial: 7, ..OURS };
+        assert_eq!(pick(22, 0, &[online(23, other)]), None);
+    }
+
+    #[test]
+    fn remap_follows_chains_and_survives_cycles() {
+        assert_eq!(follow_remap(&[], 17), 17);
+        assert_eq!(follow_remap(&[(17, 21)], 17), 21);
+        assert_eq!(follow_remap(&[(17, 21), (21, 23)], 17), 23);
+        assert_eq!(follow_remap(&[(17, 21)], 5), 5);
+        assert!([17, 21].contains(&follow_remap(&[(17, 21), (21, 17)], 17)));
+    }
+
+    /// The handle's own id wins even when the display reads as someone else's
+    /// size and identity: nothing else would find it.
+    #[test]
+    fn follows_the_live_id_when_nothing_else_identifies_it() {
+        let odd = OnlineDisplay {
+            id: 21,
+            identity: DisplayIdentity {
+                vendor: 0x756e6b6e,
+                serial: 99,
+            },
+            builtin: false,
+            size_px: (800, 600),
+        };
+        assert_eq!(pick(17, 21, &[odd]), Some(21));
+        assert_eq!(pick(17, 0, &[odd]), None);
+    }
+
+    #[test]
+    fn a_display_that_moves_back_maps_to_its_newest_id() {
+        record_id_change(80_001, 80_002);
+        record_id_change(80_002, 80_001);
+        assert_eq!(current_id(80_001), 80_001);
+        assert_eq!(current_id(80_002), 80_001);
+    }
+
+    #[test]
+    fn recorded_changes_reach_current_id() {
+        record_id_change(90_017, 90_021);
+        record_id_change(90_021, 90_023);
+        assert_eq!(current_id(90_017), 90_023);
+        assert_eq!(current_id(90_021), 90_023);
+        assert_eq!(current_id(90_023), 90_023);
     }
 }

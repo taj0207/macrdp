@@ -1,20 +1,18 @@
 //! Tailnet sidecar supervisor (`--tailnet`).
 //!
 //! Starts the bundled `macrdp-tailnet` helper (built from `tsproxy/`), which
-//! joins a tailnet as its own node and relays RDP clients to us over loopback
-//! with a PROXY v2 header (hence `--tailnet` implies `--trust-proxy-header`).
+//! joins a tailnet as its own node and relays RDP clients to our relay socket
+//! with a PROXY v2 header (hence `--tailnet` implies `--relay-socket`).
 //! The helper is restarted with backoff if it exits, its log lines are folded
 //! into ours (the first-run login URL included), and it exits on its own when
 //! we do (`MACRDP_TAILNET_PARENT`). Login state and `status.json` (read by the
 //! menu-bar controller) live in the helper's state dir.
 
 use std::io::{BufRead, BufReader};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Result};
 use tracing::{info, warn};
 
 const HELPER: &str = "macrdp-tailnet";
@@ -35,19 +33,6 @@ pub fn locate_helper() -> Option<PathBuf> {
     dev.is_file().then_some(dev)
 }
 
-/// The loopback address the helper dials to reach our listener.
-pub fn loopback_target(bind: SocketAddr) -> Result<SocketAddr> {
-    let ip = match bind.ip() {
-        IpAddr::V4(ip) if ip.is_unspecified() || ip.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
-        IpAddr::V6(ip) if ip.is_unspecified() || ip.is_loopback() => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        other => bail!(
-            "--tailnet needs the listener reachable on loopback, but --bind is {other}; \
-             bind 127.0.0.1, 0.0.0.0 or [::] instead"
-        ),
-    };
-    Ok(SocketAddr::new(ip, bind.port()))
-}
-
 /// Delay before the next restart: doubles from 2 s up to 60 s, and resets once
 /// the helper has stayed up for a minute.
 fn next_backoff(prev: Duration, ran: Duration) -> Duration {
@@ -61,14 +46,14 @@ fn next_backoff(prev: Duration, ran: Duration) -> Duration {
 }
 
 /// Run the helper for the rest of the process lifetime on a background thread.
-pub fn spawn_supervisor(helper: PathBuf, target: SocketAddr, control_url: Option<String>) {
+pub fn spawn_supervisor(helper: PathBuf, target: PathBuf, control_url: Option<String>) {
     std::thread::Builder::new()
         .name("tailnet-sidecar".into())
         .spawn(move || {
             let mut backoff = Duration::ZERO;
             loop {
                 let mut cmd = Command::new(&helper);
-                cmd.arg("-target").arg(target.to_string());
+                cmd.arg("-target").arg(&target);
                 if let Some(url) = &control_url {
                     cmd.arg("-control-url").arg(url);
                 }
@@ -79,7 +64,7 @@ pub fn spawn_supervisor(helper: PathBuf, target: SocketAddr, control_url: Option
                 let started = Instant::now();
                 match cmd.spawn() {
                     Ok(mut child) => {
-                        info!(pid = child.id(), helper = %helper.display(), %target, "tailnet sidecar started");
+                        info!(pid = child.id(), helper = %helper.display(), target = %target.display(), "tailnet sidecar started");
                         if let Some(err) = child.stderr.take() {
                             for line in BufReader::new(err).lines().map_while(Result::ok) {
                                 // Go's log prefix already carries a timestamp; drop it.
@@ -103,15 +88,6 @@ pub fn spawn_supervisor(helper: PathBuf, target: SocketAddr, control_url: Option
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn loopback_target_maps_wildcard_and_loopback_binds() {
-        let t = |s: &str| loopback_target(s.parse().unwrap()).map(|a| a.to_string());
-        assert_eq!(t("0.0.0.0:3389").unwrap(), "127.0.0.1:3389");
-        assert_eq!(t("127.0.0.1:3390").unwrap(), "127.0.0.1:3390");
-        assert_eq!(t("[::]:3389").unwrap(), "[::1]:3389");
-        assert!(t("192.168.0.60:3389").is_err());
-    }
 
     #[test]
     fn backoff_doubles_caps_and_resets_after_a_long_run() {

@@ -11,15 +11,116 @@ use std::sync::Arc;
 use anyhow::Result;
 use bytes::Bytes;
 use ironrdp_server::{
-    BitmapUpdate, DesktopSize, DisplayUpdate, PixelFormat, RdpServerDisplay,
-    RdpServerDisplayUpdates,
+    BitmapUpdate, DesktopSize, DisplayContext, DisplayUpdate, PixelFormat, RdpServerDisplay,
+    RdpServerDisplayUpdates, ServerError, ServerErrorExt as _, ServerResult,
 };
+
+/// The server's display traits use its own error type; capture code uses anyhow.
+/// Keeps the whole context chain in the message (the server logs it with `{:#}`).
+///
+/// A capture that did not start for lack of Screen Recording permission
+/// becomes a `ServerErrorKind::ErrorInfo` error: the server then sends
+/// ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES, so the client shows why the
+/// connection ended.
+pub(crate) fn display_error(error: anyhow::Error) -> ServerError {
+    use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+    if error.downcast_ref::<ScreenRecordingDenied>().is_some() {
+        return ServerError::new(
+            "display capture",
+            ironrdp_server::ServerErrorKind::ErrorInfo(ErrorInfo::ProtocolIndependentCode(
+                ProtocolIndependentCode::ServerInsufficientPrivileges,
+            )),
+        )
+        .with_source(std::io::Error::other(format!("{error:#}")));
+    }
+    ServerError::reason("display capture", format!("{error:#}"))
+}
+
+/// Context on a capture start error when the Mac has no Screen Recording
+/// permission for macrdp (see `display_error`).
+///
+/// Ported from macrdp-v1 d42dbd0, relicensed to MIT OR Apache-2.0 by the
+/// author.
+#[derive(Debug)]
+struct ScreenRecordingDenied;
+
+impl std::fmt::Display for ScreenRecordingDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Screen Recording permission is not granted")
+    }
+}
+
+/// Whether a capture start error comes from a missing Screen Recording
+/// permission. `preflight()` alone is not enough: after the permission is
+/// removed from a running macrdp it still returns true (seen on macOS 15.7),
+/// while ScreenCaptureKit fails with "The user declined TCCs for application,
+/// window, display capture". NoShareableContent can carry only localized text.
+#[cfg(target_os = "macos")]
+pub(crate) fn screen_recording_denied(error: anyhow::Error) -> anyhow::Error {
+    if let Some(definite) = declined_tcc(&error) {
+        crate::permissions::record_capture_rejection(definite);
+    }
+    with_start_reason(error, crate::permissions::screen_allowed())
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn declined_tcc(error: &anyhow::Error) -> Option<bool> {
+    // A domain-qualified code takes precedence over localized wrapper text.
+    for cause in error.chain() {
+        let text = cause.to_string();
+        // SCStreamErrorUserDeclined, when the underlying NSError survives.
+        // Never interpret another domain's code or a generic SCK failure as a denial.
+        for prefix in [
+            "Domain=com.apple.ScreenCaptureKit.SCStreamErrorDomain Code=",
+            "Domain=SCStreamErrorDomain Code=",
+        ] {
+            if let Some((_, code)) = text.split_once(prefix) {
+                return (code.split_whitespace().next() == Some("-3801")).then_some(true);
+            }
+        }
+    }
+    error
+        .chain()
+        .any(|cause| {
+            let text = cause.to_string();
+            // macOS localizes SCK messages independently of the controller language.
+            // Match the user declining TCC in the same cause, not our outer hint
+            // about a possible permission issue or an unrelated capture failure.
+            text.contains("TCC")
+                && (text.contains("declined TCC")
+                    || text.contains("denied TCC")
+                    || text.contains("用户拒绝")
+                    || text.contains("用户已拒绝")
+                    || text.contains("使用者拒絕")
+                    || text.contains("使用者已拒絕")
+                    || text.contains("用戶拒絕")
+                    || text.contains("用戶已拒絕")
+                    || text.contains("TCCを拒否")
+                    || text.contains("TCCが拒否")
+                    || text.contains("ユーザによって拒否"))
+        })
+        .then_some(false)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn with_start_reason(error: anyhow::Error, screen_recording_granted: bool) -> anyhow::Error {
+    if screen_recording_granted {
+        return error;
+    }
+    tracing::warn!(
+        "Screen Recording permission is not granted: the client is told \
+         (insufficient privileges). Enable macrdp in System Settings → \
+         Privacy & Security → Screen Recording, then restart macrdp."
+    );
+    error.context(ScreenRecordingDenied)
+}
 use tokio::sync::Notify;
 
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
 
 use crate::cursor::CursorState;
+use ironrdp_pdu::gcc::{Monitor, MonitorFlags};
 
 /// Tuning for the H.264 on-demand-keyframe feature (`--keyframe-on-change`).
 /// Built from CLI flags in `main.rs`; all percentages are of the full frame.
@@ -129,6 +230,11 @@ struct PendingResizeInner {
     /// Milliseconds since `epoch` of the last `request()` call; 0 = no
     /// pending request (never requested, or already consumed).
     last_update_ms: AtomicU64,
+    /// --multi-monitor: the session layout that goes with the queued size
+    /// (`Some(None)` = a single-monitor session). Moved to `layout_ready` when
+    /// the size is consumed, for the reactivation's `updates()` to apply.
+    layout_queued: std::sync::Mutex<Option<Option<crate::monitor_layout::Layout>>>,
+    layout_ready: std::sync::Mutex<Option<Option<crate::monitor_layout::Layout>>>,
 }
 
 impl PendingResize {
@@ -138,6 +244,8 @@ impl PendingResize {
                 epoch: Instant::now(),
                 size: AtomicU32::new(0),
                 last_update_ms: AtomicU64::new(0),
+                layout_queued: std::sync::Mutex::new(None),
+                layout_ready: std::sync::Mutex::new(None),
             }),
         }
     }
@@ -156,6 +264,42 @@ impl PendingResize {
         self.inner
             .last_update_ms
             .store(self.now_ms().max(1), Ordering::Relaxed);
+    }
+
+    /// Like [`request`](Self::request), with the session layout that goes
+    /// with the size (`None` = a single-monitor session). It reaches
+    /// [`take_layout`](Self::take_layout) once the size has been consumed.
+    pub fn request_with_layout(
+        &self,
+        width: u16,
+        height: u16,
+        layout: Option<crate::monitor_layout::Layout>,
+    ) {
+        *self
+            .inner
+            .layout_queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(layout);
+        self.request(width, height);
+    }
+
+    /// What [`take_layout`](Self::take_layout) would return, left in place.
+    pub fn peek_layout(&self) -> Option<Option<crate::monitor_layout::Layout>> {
+        self.inner
+            .layout_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// The layout of the last consumed request, if it carried one. `Some(None)`
+    /// means the session became single-monitor.
+    pub fn take_layout(&self) -> Option<Option<crate::monitor_layout::Layout>> {
+        self.inner
+            .layout_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 
     /// True if a request is outstanding (settled or not yet). The capture
@@ -183,6 +327,32 @@ impl PendingResize {
             .compare_exchange(last_ms, 0, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
         {
+            return None;
+        }
+        let queued = self
+            .inner
+            .layout_queued
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        *self
+            .inner
+            .layout_ready
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = queued;
+        Some(unpack_size(self.inner.size.load(Ordering::Relaxed)))
+    }
+
+    /// Drop any outstanding request, settled or not, and return the size it
+    /// carried. Called when a new connection negotiates its size: a request
+    /// queued by the previous connection (a resize less than
+    /// [`RESIZE_DEBOUNCE`] before it disconnected) belongs to a client that is
+    /// gone, and applying it would override the size the new client asked for.
+    pub fn clear(&self) -> Option<(u16, u16)> {
+        for slot in [&self.inner.layout_queued, &self.inner.layout_ready] {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        if self.inner.last_update_ms.swap(0, Ordering::Relaxed) == 0 {
             return None;
         }
         Some(unpack_size(self.inner.size.load(Ordering::Relaxed)))
@@ -248,15 +418,66 @@ impl SharedDesktopSize {
 /// attach them as soon as the last client disconnects.
 #[derive(Clone, Default)]
 pub struct SessionTracker {
+    /// Read leases span overlay work, including pending disconnect locks.
+    pub overlay_work: Arc<tokio::sync::RwLock<()>>,
     pub count: Arc<AtomicUsize>,
     /// Notified whenever `count` changes. `tokio::sync::Notify` is
     /// edge-triggered; we wake one waiter per state transition, which
     /// is what the watchdog needs.
     pub notify: Arc<Notify>,
+    /// Sessions kept counted across a reactivation macrdp triggered (see
+    /// [`hold_for_reactivation`](Self::hold_for_reactivation)), each taken
+    /// over by the next `enter`.
+    holds: Arc<AtomicUsize>,
 }
 
+/// How long a reactivation hold lasts if no new display stream takes it over
+/// (the client left during the reactivation).
+const REACTIVATION_HOLD_MAX: Duration = Duration::from_secs(15);
+
 impl SessionTracker {
+    /// Keeps the session counted across a reactivation macrdp triggered: the
+    /// old display stream ends before the new one starts, and a multi-monitor
+    /// re-layout takes 2-4 s in between (re-moding and arranging displays),
+    /// longer than the session watcher's grace, so it read as a disconnect and
+    /// a reconnect (window-follow swept the windows away and back, live
+    /// 2026-11-25). The next `enter` takes the hold over; if none comes within
+    /// `max`, the hold is released as a leave.
+    fn hold_for_reactivation(&self, max: Duration) {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        let prev = self.count.fetch_add(1, Ordering::SeqCst);
+        tracing::info!(
+            prev,
+            now = prev + 1,
+            "SessionTracker::hold (macrdp-triggered reactivation)"
+        );
+        self.notify.notify_one();
+        let tracker = self.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(max);
+            if tracker.take_hold() {
+                tracing::warn!(
+                    "SessionTracker: no display stream after a reactivation — releasing its hold"
+                );
+                tracker.leave();
+            }
+        });
+    }
+
+    fn take_hold(&self) -> bool {
+        self.holds
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |h| h.checked_sub(1))
+            .is_ok()
+    }
+
     fn enter(&self) {
+        if self.take_hold() {
+            tracing::info!(
+                now = self.count.load(Ordering::SeqCst),
+                "SessionTracker::enter (takes over the reactivation hold)"
+            );
+            return;
+        }
         let prev = self.count.fetch_add(1, Ordering::SeqCst);
         tracing::info!(prev, now = prev + 1, "SessionTracker::enter");
         self.notify.notify_one();
@@ -296,11 +517,41 @@ impl Drop for CountedUpdates {
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for CountedUpdates {
-    async fn next_update(&mut self) -> Result<Option<DisplayUpdate>> {
-        self.inner.next_update().await
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        let update = self.inner.next_update().await;
+        // The server reactivates on a Resize and then drops this stream.
+        if let Ok(Some(DisplayUpdate::Resize(_))) = &update {
+            self.tracker.hold_for_reactivation(REACTIVATION_HOLD_MAX);
+        }
+        update
     }
 }
 
+/// The current connection's "client minimized" flag.
+///
+/// ironrdp-server makes a new flag for each connection and hands it to
+/// [`CaptureDisplay::updates`] in its `DisplayContext`. `updates` puts it here, so
+/// readers that live for the whole server (the audio capture) see the current
+/// connection's flag.
+#[derive(Clone, Debug, Default)]
+pub struct SuppressedFlag(Arc<std::sync::Mutex<Arc<AtomicBool>>>);
+
+impl SuppressedFlag {
+    /// Makes `flag` the current connection's flag.
+    pub fn set(&self, flag: Arc<AtomicBool>) {
+        *self.0.lock().unwrap() = flag;
+    }
+
+    pub fn load(&self) -> bool {
+        self.0.lock().unwrap().load(Ordering::Relaxed)
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap().store(false, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone)]
 pub struct CaptureDisplay {
     /// Session desktop size — shared with the input handler and the H.264
     /// pipeline so all three stay in sync when `auto_size` adopts the
@@ -311,13 +562,13 @@ pub struct CaptureDisplay {
     /// serving the size resolved at startup. Serving the client's exact
     /// resolution means the client never rescales the decoded video —
     /// client-side rescaling on mstsc costs typing latency and, with
-    /// `--enable-h264`, audio desync. Enabled by default on the
+    /// H.264, audio desync. Enabled by default on the
     /// mirror-primary path when no explicit `--width`/`--height`/`--hidpi`
     /// was given; `--no-client-resolution` opts out.
     ///
-    /// The actual size negotiation happens in the vendored
-    /// `ironrdp-acceptor` (`honor_client_desktop_size`, wired via
-    /// `RdpServer::set_honor_client_desktop_size`): the client's true
+    /// The actual size negotiation happens in `ironrdp-acceptor`
+    /// (`set_honor_client_desktop_size`, wired via the server builder's
+    /// `with_honor_client_desktop_size`): the client's true
     /// request is only visible in its GCC Client Core Data, and the
     /// acceptor commits a size in Demand Active before any server code
     /// runs. This flag's job is the receiving end — adopt the negotiated
@@ -338,10 +589,9 @@ pub struct CaptureDisplay {
     /// and we only fall through to it when the caller didn't ask for
     /// anything specific.
     pub display_id: Option<u32>,
-    /// Target display's logical size in points — fed through to
-    /// `CursorState` for the (currently disabled) position-polling
-    /// path. Caller queries it from `CGDisplay::main()` for the
-    /// primary path, or from `VirtualDisplay::size_pts()`.
+    /// Target display's logical size in points (for `pointer_scale`).
+    /// Caller queries it from `CGDisplay::main()` for the primary path, or
+    /// from `VirtualDisplay::size_pts()`.
     pub screen_size_pts: (f64, f64),
     /// True when serving a `--virtual-display`. On disconnect the capture
     /// session warps the cursor back onto the primary physical display, so it
@@ -356,7 +606,13 @@ pub struct CaptureDisplay {
     /// counter that drives the `--detach-primary` session-transition
     /// watcher. `None` disables the wrap entirely (zero overhead).
     pub session_tracker: Option<SessionTracker>,
-    /// EGFX/H.264 frame sink (macOS-only, opt-in via `--enable-h264`). When
+    /// A headless mode (--detach-primary / --capture-primary /
+    /// --shield-primary) is on: the virtual display is the only visible one,
+    /// so it is re-anchored as main and windows are gathered after a re-mode.
+    /// Not implied by `session_tracker`, which plain --virtual-display also
+    /// has with --restore-windows-on-disconnect.
+    pub headless: bool,
+    /// EGFX/H.264 frame sink (macOS-only, off with `--no-h264`). When
     /// `Some`, every captured SCK frame is submitted to the H.264 encoder; once
     /// EGFX has negotiated, the legacy BitmapUpdate path is suppressed and the
     /// display is served entirely over EGFX.
@@ -373,6 +629,10 @@ pub struct CaptureDisplay {
     /// Trailing flush frames re-sent after the last change to drain mstsc's
     /// presentation buffer (`--flush-frames`; EGFX/H.264 path only). 0 disables.
     pub flush_frames: u32,
+    /// `--capture-nv12` (experimental): ScreenCaptureKit delivers NV12 that the
+    /// encoder takes as-is, instead of BGRA it converts on the CPU. No effect
+    /// without H.264.
+    pub capture_nv12: bool,
     /// Shared "client minimized" flag from the vendor server's
     /// `SuppressOutput` handler. When set, `next_update` short-circuits
     /// (no SCK pull, no encode, no ship) and waits on a short timer
@@ -381,7 +641,7 @@ pub struct CaptureDisplay {
     /// frame. `None` disables the gate entirely (single-binary builds
     /// where the server doesn't expose the handle — e.g., the non-macOS
     /// stub).
-    pub display_suppressed: Option<Arc<AtomicBool>>,
+    pub display_suppressed: Option<SuppressedFlag>,
     /// Client-driven live-resize request in flight (MS-RDPEDISP monitor
     /// layout — the client resized its window mid-session). `request_layout`
     /// writes to it; the capture loop polls + debounces it into an actual
@@ -390,9 +650,10 @@ pub struct CaptureDisplay {
     /// path (both codec paths) and, via `virtual_display` below, on the
     /// virtual-display path.
     pub pending_resize: PendingResize,
-    /// Operator ceiling for a live client-requested resize (`--max-client-size`),
-    /// mirroring the connect-time cap the vendored acceptor applies. `None` =
-    /// no cap beyond the protocol max (still enforced by `adopt_client_size`).
+    /// Ceiling for a live client-requested resize (`--max-client-size`, default
+    /// 4096x2304), mirroring the connect-time cap the vendored acceptor applies.
+    /// `None` = no cap beyond the protocol max (still enforced by
+    /// `adopt_client_size`).
     pub max_client_size: Option<DesktopSize>,
     /// Set by the capture loop just before it emits a server-driven
     /// `DisplayUpdate::Resize` (blank recovery's same-size reactivate, or a
@@ -407,6 +668,28 @@ pub struct CaptureDisplay {
     /// pinned off there, and `updates()` re-modes the display to match
     /// `desktop_size` before each capture stream is built.
     pub virtual_display: Option<Arc<std::sync::Mutex<crate::virtual_display::VirtualDisplay>>>,
+    /// When the virtual display runs HiDPI (`--virtual-display-hidpi`). With
+    /// `Auto`, decided per connection from the client's desktop scale factor
+    /// in `sync_virtual_display`.
+    pub vd_hidpi: crate::virtual_display::HidpiPolicy,
+    /// --multi-monitor: the connection's adopted monitor layout (`None` for a
+    /// single-monitor client), and the extra virtual displays serving its
+    /// non-primary monitors (`None` without --multi-monitor).
+    pub session_layout: crate::multi_monitor::SessionLayout,
+    /// Where the main virtual display's size is remembered after each re-mode,
+    /// for the next start (src/last_size.rs). `None` without a virtual display
+    /// or with --no-client-resolution.
+    pub last_size_path: Option<std::path::PathBuf>,
+    /// --main-display-while-connected: the session's primary display is the
+    /// main display while connected (src/main_display.rs).
+    pub main_display_while_connected: bool,
+    pub extra_displays: Option<Arc<std::sync::Mutex<crate::multi_monitor::ExtraDisplays>>>,
+    /// --multi-monitor: the monitors and displays being served, for input.
+    pub active_monitors: crate::multi_monitor::ActiveMonitors,
+    /// The session's UI scale for the pointer (see `pointer_scale`): set at
+    /// connect and from each monitor layout, and read live by the capture
+    /// loop so a scale change resends the pointer.
+    pub pointer_ui_scale: Arc<std::sync::atomic::AtomicU32>,
 
     /// The `--capture-primary` blanking guard (shared with main.rs), so a live
     /// re-mode can **re-assert the gamma-black** after it: a display
@@ -431,25 +714,217 @@ pub struct CaptureDisplay {
     /// `--shield-primary` is active.
     pub shielded_primary:
         Option<Arc<std::sync::Mutex<Option<crate::virtual_display::ShieldedPrimary>>>>,
+    /// Fast connect: run the slow part of `updates()` (waking the displays,
+    /// re-moding and arranging them, starting capture) in a task, so the
+    /// connection reads the client's PDUs meanwhile. The server reads no PDU
+    /// until `updates()` returns, so the dynamic channels and the EGFX
+    /// handshake used to wait for all of it (5-8 s on a two-monitor connect,
+    /// 2026-11-30). `None` runs it inline (`MACRDP_FAST_CONNECT=0`).
+    pub deferred_setup: Option<DeferredSetup>,
+}
+
+/// Shared state of [`CaptureDisplay::deferred_setup`].
+#[derive(Clone, Default)]
+pub struct DeferredSetup {
+    /// Ends the connection with a reason when a deferred setup fails (set
+    /// once the server is built); see [`DeferredUpdates`].
+    pub disconnect: Arc<std::sync::OnceLock<ironrdp_server::ErrorInfoDisconnectHandle>>,
+    /// One setup at a time: a reactivation's waits for one still running.
+    turn: Arc<tokio::sync::Mutex<()>>,
+    /// The display's size in points as the last deferred setup left it (it
+    /// runs on a clone of the display).
+    screen_size_pts: Arc<std::sync::Mutex<Option<(f64, f64)>>>,
+}
+
+/// Whether the audio stream was bound while a deferred display setup ran
+/// (the count of bindings moved), so it must bind again to the settled
+/// display: with fast connect the audio channel starts alongside the setup.
+/// A stream bound before the setup began (a reactivation) is left alone, as
+/// before. Pure, unit-tested.
+fn audio_bound_during(builds_before: u64, builds_after: u64) -> bool {
+    builds_after != builds_before
+}
+
+/// Whether fast connect is on (`MACRDP_FAST_CONNECT`, default on).
+pub fn fast_connect_enabled() -> bool {
+    !matches!(
+        std::env::var("MACRDP_FAST_CONNECT").as_deref(),
+        Ok("0") | Ok("false") | Ok("FALSE")
+    )
+}
+
+/// The display updates of a connection whose setup runs in a task
+/// ([`CaptureDisplay::deferred_setup`]): waits for it, then passes the
+/// stream's updates through.
+struct DeferredUpdates {
+    task: Option<tokio::task::JoinHandle<anyhow::Result<Box<dyn RdpServerDisplayUpdates + Send>>>>,
+    inner: Option<Box<dyn RdpServerDisplayUpdates + Send>>,
+    disconnect: Arc<std::sync::OnceLock<ironrdp_server::ErrorInfoDisconnectHandle>>,
+}
+
+impl DeferredUpdates {
+    /// A failed setup ends the connection as the inline path did: with
+    /// ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES for a missing Screen Recording
+    /// grant (the server only logs a `next_update` error, so the handle sends
+    /// it), otherwise a plain disconnect. Returns whether the handle's
+    /// disconnect is on its way.
+    fn fail(&self, error: &anyhow::Error) -> bool {
+        tracing::warn!(error = format!("{error:#}"), "display setup failed");
+        if error.downcast_ref::<ScreenRecordingDenied>().is_none() {
+            return false;
+        }
+        use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+        self.disconnect.get().is_some_and(|handle| {
+            handle
+                .disconnect(ErrorInfo::ProtocolIndependentCode(
+                    ProtocolIndependentCode::ServerInsufficientPrivileges,
+                ))
+                .is_ok()
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl RdpServerDisplayUpdates for DeferredUpdates {
+    async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+        if let Some(task) = self.task.as_mut() {
+            // Awaiting `&mut JoinHandle` is cancel safe: a dropped poll leaves
+            // the task running and the handle in place.
+            let result = task.await;
+            self.task = None;
+            let error = match result {
+                Ok(Ok(inner)) => {
+                    self.inner = Some(inner);
+                    None
+                }
+                Ok(Err(error)) => Some(error),
+                Err(join) => Some(anyhow::anyhow!("display setup task ended: {join}")),
+            };
+            if let Some(error) = error {
+                if !self.fail(&error) {
+                    return Ok(None); // ends the connection
+                }
+            }
+        }
+        match self.inner.as_mut() {
+            Some(inner) => inner.next_update().await,
+            // After a failure: the disconnect is on its way.
+            None => std::future::pending().await,
+        }
+    }
+}
+
+/// Which of ScreenCaptureKit's displays to mirror when no virtual display is
+/// set: the main display, which is the one input maps the mouse onto
+/// (`CGDisplay::main()`), falling back to the first. SCK doesn't list the main
+/// display first on every multi-monitor Mac, and mirroring another one put the
+/// picture on one monitor and the mouse on a different one (#205). Pure, so
+/// it's unit-tested on every target.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mirror_display_index(display_ids: &[u32], main_id: u32) -> Option<usize> {
+    if display_ids.is_empty() {
+        return None;
+    }
+    Some(
+        display_ids
+            .iter()
+            .position(|&id| id == main_id)
+            .unwrap_or(0),
+    )
+}
+
+/// Backoff while SCK trails a display (re-)registration; `None` gives up after ~3.5 s.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn sck_retry_delay(attempt: u32) -> Option<Duration> {
+    const DELAYS_MS: [u64; 6] = [100, 200, 400, 800, 1000, 1000];
+    DELAYS_MS
+        .get(attempt as usize)
+        .map(|&ms| Duration::from_millis(ms))
+}
+
+/// SCK listed no display with the wanted id, even after retrying.
+#[derive(Debug)]
+struct DisplayMissing {
+    id: u32,
+    seen: String,
+}
+
+impl std::fmt::Display for DisplayMissing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "SCK enumeration has no display with id={} — the virtual display didn't \
+             register, or the WindowServer hasn't picked it up yet. SCK sees: [{}]",
+            self.id, self.seen
+        )
+    }
+}
+
+impl std::error::Error for DisplayMissing {}
+
+/// Options for display-only `SCShareableContent` queries.
+///
+/// Every capture and audio caller only reads `content.displays()` and discards
+/// the window list. The default query (`exclude_desktop_windows = false`,
+/// `on_screen_windows_only = false`) asks `replayd` to serialise every
+/// off-screen window across XPC. On macOS, `WindowServer` can accumulate
+/// thousands of off-screen 1×1 `"Packages Display 1..8 Shield"` windows across
+/// display sleep/wake cycles (~12,264 leaked overnight on macOS 26.6.2),
+/// stalling each unfiltered call for ~8.4 s (~16.6 s on connect when video and
+/// audio query back-to-back). Limiting to on-screen, non-desktop windows
+/// returns the same display list in ~20 ms.
+#[cfg(target_os = "macos")]
+pub(crate) fn display_shareable_content_options(
+) -> screencapturekit::async_api::AsyncSCShareableContentOptions {
+    screencapturekit::async_api::AsyncSCShareableContent::create()
+        .with_exclude_desktop_windows(true)
+        .with_on_screen_windows_only(true)
+}
+
+/// Fetch `SCShareableContent` for callers that only inspect `.displays()`.
+#[cfg(target_os = "macos")]
+pub(crate) async fn shareable_content_for_displays() -> std::result::Result<
+    screencapturekit::shareable_content::SCShareableContent,
+    screencapturekit::error::SCError,
+> {
+    display_shareable_content_options().get().await
 }
 
 /// Look up the primary display's pixel dimensions via ScreenCaptureKit.
 ///
-/// Returns `None` on non-macOS targets so the caller can fall back to a stub
-/// default. On macOS, failures surface as `Err` because they almost always
-/// mean Screen Recording permission is missing — that's a setup problem the
-/// user needs to see, not silently paper over.
+/// Without Screen Recording, use the main display's logical bounds. Querying
+/// SCK here could trigger another prompt and make launchd restart the server
+/// on denial, before the controller could even finish guiding the user.
 pub async fn primary_display_size() -> Result<Option<(u16, u16)>> {
     #[cfg(target_os = "macos")]
     {
         use anyhow::{anyhow, Context};
-        use screencapturekit::async_api::AsyncSCShareableContent;
 
-        let content = AsyncSCShareableContent::get().await.map_err(|e| {
-            anyhow!("AsyncSCShareableContent::get failed (Screen Recording permission?): {e:?}")
-        })?;
+        let fallback = || {
+            let size = core_graphics::display::CGDisplay::main().bounds().size;
+            (size.width > 0.0 && size.height > 0.0)
+                .then_some((size.width as u16, size.height as u16))
+        };
+        if !crate::permissions::screen_allowed() {
+            return Ok(fallback());
+        }
+        let content = match shareable_content_for_displays().await {
+            Ok(content) => content,
+            Err(e) => {
+                let error =
+                    screen_recording_denied(anyhow!("AsyncSCShareableContent::get failed: {e:?}"));
+                if error.is::<ScreenRecordingDenied>() {
+                    return Ok(fallback());
+                }
+                return Err(error);
+            }
+        };
         let displays = content.displays();
-        let display = displays.first().context("no displays available")?;
+        let ids: Vec<u32> = displays.iter().map(|d| d.display_id()).collect();
+        let main_id = core_graphics::display::CGDisplay::main().id;
+        let display = mirror_display_index(&ids, main_id)
+            .map(|i| &displays[i])
+            .context("no displays available")?;
         let w = u16::try_from(display.width()).context("display width > u16")?;
         let h = u16::try_from(display.height()).context("display height > u16")?;
         Ok(Some((w, h)))
@@ -489,8 +964,82 @@ fn adopt_client_size(
     }
 }
 
+/// The UI scale for the main virtual display: the HiDPI policy's (2 for a
+/// Retina client under `VD_HIDPI=auto`), except 1 in a multi-monitor session.
+/// Multi-monitor arranges every display in points and treats a point as a
+/// pixel, and its extra displays are 1:1, so its main display is too. A HiDPI
+/// display keeps its HiDPI-ness; only its point size changes.
+pub(crate) fn session_ui_scale(multi_monitor: bool, policy: u32) -> u32 {
+    if multi_monitor {
+        1
+    } else {
+        policy
+    }
+}
+
+/// Clamp a client-requested size to `--max-client-size`, per dimension.
+///
+/// The acceptor clamps the size it negotiates in Demand Active, but
+/// `request_initial_size` receives the client's Confirm Active echo, which a
+/// client can fill with its own requested size instead (mstsc asking for
+/// 3840x2160 was observed doing so, issue #211). The echo is client-controlled,
+/// so the ceiling has to be applied here too, before anything is sized from it.
+fn cap_client_size(client: DesktopSize, max: Option<DesktopSize>) -> DesktopSize {
+    match max {
+        Some(max) => DesktopSize {
+            width: client.width.min(max.width),
+            height: client.height.min(max.height),
+        },
+        None => client,
+    }
+}
+
 #[async_trait::async_trait]
 impl RdpServerDisplay for CaptureDisplay {
+    /// The most monitors a mid-session layout may have (MS-RDPEDISP
+    /// MaxNumMonitors). 1 without --multi-monitor. With it, the session's
+    /// monitor count and at least 2, unless MACRDP_MULTI_MONITOR_MAX says
+    /// otherwise. Not 16 for everyone: with 16, Windows App on Windows didn't
+    /// open graphics on a reconnect after a server restart (2 works, live
+    /// 2026-11-25).
+    async fn monitor_count(&mut self) -> u32 {
+        if self.extra_displays.is_none() {
+            return 1;
+        }
+        if let Some(n) = std::env::var("MACRDP_MULTI_MONITOR_MAX")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&n| (1..=16).contains(&n))
+        {
+            return n;
+        }
+        let session = self
+            .session_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or(0, |l| l.monitors().len());
+        u32::try_from(session).unwrap_or(2).clamp(2, 16)
+    }
+
+    /// The layout the reactivation in progress will serve (IronRDP fork,
+    /// server divergence (36)): a layout change the capture loop just
+    /// applied, not yet moved into `session_layout` (`updates()` does that),
+    /// or the current one. Without it the reactivation's Monitor Layout PDU
+    /// kept the connect-time layout, and a client whose layout changed drew
+    /// both monitors' pictures on one screen (live 2026-11-25).
+    async fn monitor_layout(&mut self) -> Option<Vec<Monitor>> {
+        let layout = match self.pending_resize.peek_layout() {
+            Some(change) => change,
+            None => self
+                .session_layout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        };
+        layout.map(|l| l.client_monitors().to_vec())
+    }
+
     async fn size(&mut self) -> DesktopSize {
         let (width, height) = self.desktop_size.get();
         DesktopSize { width, height }
@@ -524,6 +1073,40 @@ impl RdpServerDisplay for CaptureDisplay {
             return DesktopSize { width, height };
         }
 
+        // A new connection (reactivations we trigger returned above). A live
+        // resize the previous client queued just before it disconnected is
+        // still pending (the state outlives connections); left alone, the
+        // capture loop applies it right after this connection is sized, at
+        // this client's scale. Seen live 2026-11-22: a 1920x1080 1x resize
+        // queued 0.24 s before a disconnect re-moded the next connection
+        // from 3456x2168 to 1920x1080 at 2x, 25 hours later.
+        if let Some((stale_w, stale_h)) = self.pending_resize.clear() {
+            tracing::info!(
+                stale_w,
+                stale_h,
+                "dropping a live resize left over from the previous connection"
+            );
+        }
+
+        // The server has just published the scale this client announced.
+        self.pointer_ui_scale
+            .store(self.vd_hidpi.ui_scale(), Ordering::Relaxed);
+
+        // A multi-monitor session's size is the monitors' bounding box, which
+        // the acceptor negotiated (and capped monitor by monitor). mstsc
+        // confirms its primary monitor's size instead (seen live 2026-11-25:
+        // Demand Active 3286x1080, Confirm Active 1920x1080), so the layout,
+        // not the echo, decides.
+        let layout_desktop = self
+            .session_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(crate::monitor_layout::Layout::desktop);
+        let client_size = match layout_desktop {
+            Some((width, height)) => DesktopSize { width, height },
+            None => cap_client_size(client_size, self.max_client_size),
+        };
         if let Some(adopted) = adopt_client_size(self.auto_size, (width, height), client_size) {
             tracing::info!(
                 client_w = adopted.width,
@@ -555,13 +1138,18 @@ impl RdpServerDisplay for CaptureDisplay {
     /// Debounced by the capture loop via `pending_resize` so a window drag
     /// (many PDUs/sec) produces one resize, not one per tick. Both codec
     /// paths ride the same core deactivation-reactivation; on the EGFX
-    /// (`--enable-h264`) path the capture loop additionally resets the
+    /// (H.264) path the capture loop additionally resets the
     /// per-connection surface/encoder state first so the post-reactivation
     /// rebuild starts from scratch at the new size — see
     /// `Gfx::reset_for_live_resize`'s doc comment for why (a channel-level
     /// surface swap without the core reactivation was tried first and was
     /// visually broken on a real client).
     fn request_layout(&mut self, layout: ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout) {
+        // --multi-monitor: a layout with several monitors, or one monitor in a
+        // multi-monitor session, changes the session's layout.
+        if self.extra_displays.is_some() && self.request_multi_monitor_layout(&layout) {
+            return;
+        }
         let resizable = self.auto_size || self.virtual_display.is_some();
         if !resizable {
             tracing::debug!(
@@ -582,8 +1170,20 @@ impl RdpServerDisplay for CaptureDisplay {
             return;
         };
 
+        // Moving the client window between displays of different scale (a
+        // Retina panel and a 1x monitor) can change the scale with or without
+        // the size, so this re-modes even when the size is unchanged.
+        let scale_changed = self
+            .vd_hidpi
+            .observe_client_scale(monitor.desktop_scale_factor());
+        let layout_ui_scale = self.vd_hidpi.ui_scale();
+        // Read live by the capture loop, so a change resends the pointer even
+        // when this layout doesn't re-mode the display.
+        self.pointer_ui_scale
+            .store(layout_ui_scale, Ordering::Relaxed);
+
         let (w, h) = monitor.dimensions();
-        let (Ok(mut width), Ok(mut height)) = (u16::try_from(w), u16::try_from(h)) else {
+        let (Ok(width), Ok(height)) = (u16::try_from(w), u16::try_from(h)) else {
             tracing::warn!(
                 w,
                 h,
@@ -592,16 +1192,19 @@ impl RdpServerDisplay for CaptureDisplay {
             return;
         };
 
-        if let Some(max) = self.max_client_size {
-            width = width.min(max.width);
-            height = height.min(max.height);
-        }
-
+        let requested = cap_client_size(DesktopSize { width, height }, self.max_client_size);
         let (cur_w, cur_h) = self.desktop_size.get();
-        let Some(adopted) =
-            adopt_client_size(resizable, (cur_w, cur_h), DesktopSize { width, height })
-        else {
-            return; // no-op: unchanged, or outside the protocol-legal band
+        let Some(adopted) = adopt_client_size(resizable, (cur_w, cur_h), requested) else {
+            // Size unchanged (or outside the protocol-legal band): only a
+            // scale change still needs a re-mode, at the current size.
+            if scale_changed {
+                tracing::info!(
+                    ui_scale = self.vd_hidpi.ui_scale(),
+                    "client display scale changed — re-moding at the same size (debounced)"
+                );
+                self.queue_resize(cur_w, cur_h);
+            }
+            return;
         };
 
         tracing::info!(
@@ -609,21 +1212,245 @@ impl RdpServerDisplay for CaptureDisplay {
             client_h = adopted.height,
             prev_w = cur_w,
             prev_h = cur_h,
+            desktop_scale_factor = ?monitor.desktop_scale_factor(),
+            ui_scale = self.vd_hidpi.ui_scale(),
             "client resized its window — resizing the session (debounced)"
         );
-        self.pending_resize.request(adopted.width, adopted.height);
+        self.queue_resize(adopted.width, adopted.height);
     }
 
-    async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>> {
-        // `sync_virtual_display` is a sync block (no awaits) so the display
-        // mutex guard never lives across an await point (Send bound on the
-        // returned future).
-        let (width, height) = self.sync_virtual_display();
-        self.build_updates(width, height).await
+    async fn updates(
+        &mut self,
+        ctx: DisplayContext,
+    ) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+        if let Some(slot) = self.display_suppressed.as_ref() {
+            slot.set(ctx.display_suppressed);
+        }
+        // --multi-monitor: a layout change applied by the live resize that
+        // led to this reactivation. Inline in both modes: the EGFX side reads
+        // the layout as soon as its channel is ready.
+        if let Some(layout) = self.pending_resize.take_layout() {
+            tracing::info!(
+                monitors = layout.as_ref().map_or(1, |l| l.monitors().len()),
+                "multi-monitor: applying the client's new monitor layout"
+            );
+            *self
+                .session_layout
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = layout;
+        }
+        let Some(deferred) = self.deferred_setup.clone() else {
+            return self
+                .setup_updates()
+                .await
+                .map(|updates| updates as Box<dyn RdpServerDisplayUpdates>)
+                .map_err(display_error);
+        };
+        if let Some(pts) = deferred
+            .screen_size_pts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            self.screen_size_pts = pts;
+        }
+        let mut this = self.clone();
+        let disconnect = Arc::clone(&deferred.disconnect);
+        let task = tokio::spawn(async move {
+            let _turn = Arc::clone(&deferred.turn).lock_owned().await;
+            let audio_before = crate::AUDIO_STREAM_BUILDS.load(Ordering::Relaxed);
+            let result = this.setup_updates().await;
+            if audio_bound_during(
+                audio_before,
+                crate::AUDIO_STREAM_BUILDS.load(Ordering::Relaxed),
+            ) {
+                crate::REBIND_AUDIO.store(true, Ordering::Relaxed);
+            }
+            *deferred
+                .screen_size_pts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(this.screen_size_pts);
+            result
+        });
+        Ok(Box::new(DeferredUpdates {
+            task: Some(task),
+            inner: None,
+            disconnect,
+        }))
     }
 }
 
 impl CaptureDisplay {
+    /// Queues a live resize. With --multi-monitor it also queues the
+    /// single-monitor layout, so an earlier multi-monitor layout still
+    /// waiting on the debounce can't be applied with this size.
+    fn queue_resize(&self, width: u16, height: u16) {
+        if self.extra_displays.is_some() {
+            self.pending_resize.request_with_layout(width, height, None);
+        } else {
+            self.pending_resize.request(width, height);
+        }
+    }
+
+    /// --multi-monitor: handles a mid-session layout that has several
+    /// monitors, or one monitor in a multi-monitor session. Returns false to
+    /// leave a one-monitor layout in a single-monitor session to the
+    /// single-monitor resize.
+    fn request_multi_monitor_layout(
+        &mut self,
+        layout: &ironrdp_displaycontrol::pdu::DisplayControlMonitorLayout,
+    ) -> bool {
+        let current = self
+            .session_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let entries = layout.monitors();
+        if entries.len() < 2 {
+            if current.is_none() {
+                return false;
+            }
+            // Back to one monitor (the client left full screen across its
+            // monitors, say): a single-monitor session at that monitor's size.
+            let Some(m) = entries.first() else {
+                return true;
+            };
+            let (w, h) = m.dimensions();
+            let (Ok(width), Ok(height)) = (u16::try_from(w), u16::try_from(h)) else {
+                tracing::warn!(
+                    w,
+                    h,
+                    "client-requested monitor size out of range — ignoring"
+                );
+                return true;
+            };
+            let size = cap_client_size(DesktopSize { width, height }, self.max_client_size);
+            tracing::info!(
+                w = size.width,
+                h = size.height,
+                "multi-monitor: the client went back to one monitor (debounced)"
+            );
+            self.pending_resize
+                .request_with_layout(size.width, size.height, None);
+            return true;
+        }
+        let monitors: Option<Vec<Monitor>> = entries
+            .iter()
+            .map(|e| {
+                let (left, top) = e.position()?;
+                let (w, h) = e.dimensions();
+                let (w, h) = (i32::try_from(w).ok()?, i32::try_from(h).ok()?);
+                Some(Monitor {
+                    left,
+                    top,
+                    right: left.checked_add(w)?.checked_sub(1)?,
+                    bottom: top.checked_add(h)?.checked_sub(1)?,
+                    flags: if e.is_primary() {
+                        MonitorFlags::PRIMARY
+                    } else {
+                        MonitorFlags::empty()
+                    },
+                })
+            })
+            .collect();
+        let max = self
+            .max_client_size
+            .map_or((8192, 8192), |m| (m.width, m.height));
+        let Some(new) = monitors
+            .as_deref()
+            .and_then(|m| crate::monitor_layout::Layout::from_mid_session(m, max))
+        else {
+            tracing::info!(
+                layout = ?entries,
+                "multi-monitor: ignoring a mid-session layout we can't serve"
+            );
+            return true;
+        };
+        if current.as_ref() == Some(&new) {
+            return true;
+        }
+        let (width, height) = new.desktop();
+        tracing::info!(
+            monitors = new.monitors().len(),
+            desktop = ?new.desktop(),
+            layout = ?new.client_monitors(),
+            "multi-monitor: the client's monitor layout changed — re-laying out the session (debounced)"
+        );
+        self.pending_resize
+            .request_with_layout(width, height, Some(new));
+        true
+    }
+
+    /// How much to enlarge the pointer on the HiDPI virtual display, whose
+    /// cursor SkyLight returns as the 1× image (measured: a 28×40 arrow whose
+    /// NSCursor has 28×40 points, at both UI scales).
+    ///
+    /// The factor is the session's pixels per point: with "Optimize for
+    /// Retina displays" on, Windows App draws session pixels (pointer
+    /// included) 1:1, so a 2x session needs a 2x pointer and a 1x session a
+    /// 1x one. With `Auto` it comes from `pointer_ui_scale`, which follows
+    /// the client's monitor layouts; `On` uses the session width over points.
+    /// The pointer-scale cell for the capture loop to follow, with the
+    /// `--cursor-scale` multiplier it applies on top. `Some` only for `Auto`
+    /// on the HiDPI virtual display, where the pointer scale changes
+    /// mid-capture.
+    fn live_pointer_scale(&self) -> Option<(Arc<std::sync::atomic::AtomicU32>, f64)> {
+        let hidpi = self
+            .display_id
+            .is_some_and(crate::virtual_display::is_hidpi_virtual_display);
+        (hidpi && matches!(self.vd_hidpi, crate::virtual_display::HidpiPolicy::Auto(_)))
+            .then(|| (self.pointer_ui_scale.clone(), self.cursor_scale))
+    }
+
+    fn pointer_scale(&self, width: u16) -> f64 {
+        let hidpi = self
+            .display_id
+            .is_some_and(crate::virtual_display::is_hidpi_virtual_display);
+        if !hidpi {
+            return 1.0;
+        }
+        match self.vd_hidpi {
+            crate::virtual_display::HidpiPolicy::Auto(_) => {
+                f64::from(self.pointer_ui_scale.load(Ordering::Relaxed))
+            }
+            _ => f64::from(width) / self.screen_size_pts.0.max(1.0),
+        }
+    }
+
+    /// Captures the virtual display's current id, recreating the display only
+    /// when CoreGraphics no longer lists it. ScreenCaptureKit not listing it
+    /// is not enough: while the Mac is locked with its displays asleep SCK
+    /// lists no displays at all, and recreating then released a display that
+    /// was still there (seen live 2026-11-24).
+    fn resolve_virtual_display(&mut self, vd: &mut crate::virtual_display::VirtualDisplay) {
+        let before = vd.display_id();
+        match vd.ensure_live() {
+            Ok(false) => {}
+            Ok(true) => {
+                tracing::info!(
+                    old = before,
+                    new = vd.display_id(),
+                    "virtual display id changed; capturing the new one"
+                );
+                self.screen_size_pts = vd.size_pts();
+                // A re-registered display lands where WindowServer puts it; keep it main.
+                #[cfg(target_os = "macos")]
+                if self.headless
+                    && !(self.shielded_primary.is_some()
+                        && crate::virtual_display::shield_keeps_physical_main())
+                {
+                    if let Err(e) = vd.reanchor_as_main() {
+                        tracing::warn!(error = ?e, "re-anchoring the re-registered vd as main failed");
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, display_id = before, "re-resolving the virtual display failed")
+            }
+        }
+        self.display_id = Some(vd.display_id());
+    }
+
     /// Keep the virtual display's mode in sync with the session size,
     /// returning the (possibly corrected) size to serve.
     /// [`RdpServerDisplay::updates`] runs at connect AND after every
@@ -636,22 +1463,103 @@ impl CaptureDisplay {
     /// back to serving the display's actual current size. No-op without a
     /// virtual display (mirror-primary).
     fn sync_virtual_display(&mut self) -> (u16, u16) {
+        let layout = self
+            .session_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        // A multi-monitor session: the main display serves the primary monitor.
+        let primary_size = layout.as_ref().map(|l| {
+            let p = l.monitors()[l.primary()];
+            (p.width, p.height)
+        });
+        // A single-monitor client: release the extra displays BEFORE re-moding
+        // the main one. macOS refused the main display a size an extra display
+        // still had (1366x768, seen live 2026-11-25) and allowed it once the
+        // extra was gone. With a layout, the main display goes first, since
+        // the extras are arranged around it.
+        if layout.is_none() {
+            self.sync_extra_displays(None);
+        }
+        let served = self.sync_primary_display(primary_size);
+        if layout.is_some() {
+            // With a layout the extra displays' arrangement also places the
+            // main display (multi_monitor::ExtraDisplays::arrange).
+            self.sync_extra_displays(layout.as_ref());
+        } else if self.main_display_while_connected {
+            self.make_primary_the_main_display();
+        }
+        served
+    }
+
+    /// --main-display-while-connected, one monitor: the virtual display to
+    /// (0,0) as the main display, the Mac's own displays aside.
+    fn make_primary_the_main_display(&mut self) {
+        let Some(vd) = self.virtual_display.clone() else {
+            return;
+        };
+        let mut vd = vd.lock().expect("virtual display mutex poisoned");
+        match crate::main_display::arrange_as_main(&[(vd.display_id(), 0, 0)]) {
+            Ok(true) => {
+                vd.refresh_bounds();
+                self.screen_size_pts = vd.size_pts();
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                error = format!("{e:#}"),
+                "making the virtual display the main display failed"
+            ),
+        }
+    }
+
+    /// --multi-monitor: gives the session's non-primary monitors their own
+    /// virtual displays (or releases them for a single-monitor client) and
+    /// arranges all of them like the client's monitors.
+    fn sync_extra_displays(&mut self, layout: Option<&crate::monitor_layout::Layout>) {
+        let (Some(extras), Some(vd)) = (self.extra_displays.clone(), self.virtual_display.clone())
+        else {
+            return;
+        };
+        let mut extras = extras.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(layout) = layout else {
+            extras.release_all();
+            return;
+        };
+        let mut vd = vd.lock().expect("virtual display mutex poisoned");
+        if let Err(e) = extras.sync(layout, &mut vd) {
+            tracing::warn!(error = ?e, "multi-monitor: setting up the extra displays failed");
+        }
+        self.screen_size_pts = vd.size_pts();
+    }
+
+    /// Keeps the main virtual display's mode in sync: the session size, or
+    /// with `mode` (a multi-monitor session) the primary monitor's size.
+    /// Returns the size to serve.
+    fn sync_primary_display(&mut self, mode: Option<(u16, u16)>) -> (u16, u16) {
         let (width, height) = self.desktop_size.get();
         let Some(vd) = self.virtual_display.clone() else {
             return (width, height);
         };
         let mut vd = vd.lock().expect("virtual display mutex poisoned");
-        let (cur_w, cur_h) = vd.size_pts();
-        if (cur_w as u16, cur_h as u16) == (width, height) {
+        self.resolve_virtual_display(&mut vd);
+        let ui_scale = session_ui_scale(mode.is_some(), self.vd_hidpi.ui_scale());
+        let (mode_w, mode_h) = mode.unwrap_or((width, height));
+        // Compare in pixels: on a HiDPI vd the points are the session size
+        // divided by the UI scale.
+        if vd.mode_px() == (u32::from(mode_w), u32::from(mode_h)) && vd.ui_scale() == ui_scale {
             return (width, height);
         }
-        match vd.resize(u32::from(width), u32::from(height)) {
+        match vd.resize(u32::from(mode_w), u32::from(mode_h), ui_scale) {
             Ok(()) => {
                 self.screen_size_pts = vd.size_pts();
+                if let Some(path) = self.last_size_path.as_deref() {
+                    crate::last_size::save(path, mode_w, mode_h);
+                }
                 let vd_id = vd.display_id();
                 tracing::info!(
-                    width,
-                    height,
+                    width = mode_w,
+                    height = mode_h,
+                    ui_scale,
                     display_id = vd_id,
                     "virtual display re-moded to the client-requested session size"
                 );
@@ -674,12 +1582,12 @@ impl CaptureDisplay {
                 //      settles (off-thread, ~0.7 s) and read the FINAL (0,0)
                 //      bounds; too soon and it sweeps windows in a coordinate space
                 //      that's about to shift → they land off-screen.
-                // Headless-only (session_tracker is Some exactly for
-                // --capture-primary/--detach-primary, where the vd is the only
-                // visible display); skipped for plain --virtual-display, where a
-                // window off the vd may be intentionally on the physical panel.
+                // Headless-only (`headless`: --capture-primary/--detach-primary/
+                // --shield-primary, where the vd is the only visible display);
+                // skipped for plain --virtual-display, where a window off the vd
+                // may be intentionally on the physical panel.
                 #[cfg(target_os = "macos")]
-                if self.session_tracker.is_some() {
+                if self.headless {
                     // --shield-primary in keep-physical-main mode deliberately
                     // does NOT make the vd the system main display (so the lock
                     // screen stays on the visible physical panel). Re-anchoring
@@ -689,6 +1597,41 @@ impl CaptureDisplay {
                     if !skip_reanchor {
                         if let Err(e) = vd.reanchor_as_main() {
                             tracing::warn!(error = ?e, "re-anchoring the vd as main after re-mode failed");
+                        }
+                    }
+                    // Re-place the hidden panels for the new width. Install put
+                    // them above the vd for the width at connect; a vd that
+                    // shrank below a centred panel's width would leave that panel
+                    // over both top corners, killing those hot corners. Runs in
+                    // keep-physical-main shield mode too (the mirror-break
+                    // displace moved the panel there), and before the re-blank
+                    // below because a move is a reconfiguration, which resets
+                    // the capture-primary gamma.
+                    let repositioned = [
+                        self.captured_primary.as_ref().and_then(|c| {
+                            c.lock()
+                                .expect("captured_primary poisoned")
+                                .as_ref()
+                                .map(|g| g.reposition_aside())
+                        }),
+                        self.shielded_primary.as_ref().and_then(|s| {
+                            s.lock()
+                                .expect("shielded_primary poisoned")
+                                .as_ref()
+                                .map(|g| g.reposition_aside())
+                        }),
+                    ];
+                    for r in repositioned.into_iter().flatten() {
+                        match r {
+                            Ok(true) => tracing::info!(
+                                vd_width = vd.size_pts().0,
+                                "re-placed the hidden panels above the vd for its new width"
+                            ),
+                            Ok(false) => {}
+                            Err(e) => tracing::warn!(
+                                error = ?e,
+                                "re-placing the hidden panels after re-mode failed"
+                            ),
                         }
                     }
                     // 0. Re-assert the --capture-primary gamma blanking. The
@@ -787,50 +1730,171 @@ impl CaptureDisplay {
                 (width, height)
             }
             Err(e) => {
-                let (w, h) = (cur_w as u16, cur_h as u16);
+                // Keep serving the size the client negotiated: by the time this
+                // runs the client has already accepted it in Demand Active, so
+                // switching to the display's old size would build the video
+                // surface at a size the client isn't showing (a client at
+                // 1728×1084 then sees the top-left quarter of a 3456×2170
+                // surface). Capture scales from whatever mode the display is
+                // in, and the next `updates()` retries the re-mode: a failed
+                // `resize` clears `mode_px`, so the retry happens even when
+                // the next client asks for the size that last succeeded.
+                // Input maps onto the display's current points.
+                self.screen_size_pts = vd.size_pts();
                 tracing::warn!(
                     error = ?e,
                     requested_w = width,
                     requested_h = height,
-                    "virtual display live resize failed — keeping the current \
-                     display mode and serving its size"
+                    "virtual display live resize failed — serving the requested size, \
+                     scaled from the display's current mode"
                 );
-                self.desktop_size.set(w, h);
-                (w, h)
+                (width, height)
             }
         }
     }
 
     /// The body of [`RdpServerDisplay::updates`], parameterized on the final
     /// session size so the virtual-display sync above decides it first.
+    /// The multi-monitor capture, when this connection adopted a layout and
+    /// its extra displays are up; `None` to capture one display as usual.
+    #[cfg(target_os = "macos")]
+    async fn build_multi_updates(
+        &mut self,
+        trial: &mut Option<crate::permissions::Trial>,
+    ) -> Result<Option<Box<dyn RdpServerDisplayUpdates + Send>>> {
+        let layout = self
+            .session_layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let (Some(layout), Some(extras), Some(vd)) = (
+            layout,
+            self.extra_displays.clone(),
+            self.virtual_display.clone(),
+        ) else {
+            return Ok(None);
+        };
+        let main = vd
+            .lock()
+            .expect("virtual display mutex poisoned")
+            .display_id();
+        let extra_ids = extras.lock().unwrap_or_else(|e| e.into_inner()).ids();
+        // Not every monitor got a display (creating one failed; see the
+        // warning from sync_extra_displays). Serving the main display alone
+        // would leave the surfaces and input sized for the layout, so end the
+        // connection with the reason instead.
+        if extra_ids.len() + 1 != layout.monitors().len() {
+            return Err(anyhow::anyhow!(
+                "multi-monitor: {} of the client's {} monitors have a virtual display; \
+                 can't serve this layout (see the earlier warning)",
+                extra_ids.len() + 1,
+                layout.monitors().len()
+            ));
+        }
+        let ids = crate::capture_multi::display_ids(&layout, main, &extra_ids);
+        *self
+            .active_monitors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((layout.clone(), ids.clone()));
+        let mut updates = crate::capture_multi::MultiCaptureUpdates::start(
+            &layout,
+            &ids,
+            self.fps,
+            self.gfx.clone(),
+            self.cursor_scale,
+            self.flush_frames,
+            self.display_suppressed.clone(),
+            self.desktop_size.clone(),
+            self.pending_resize.clone(),
+            self.suppress_next_adopt.clone(),
+            crate::capture_multi::Relayout {
+                session_layout: self.session_layout.clone(),
+                active_monitors: self.active_monitors.clone(),
+                virtual_display: vd,
+                extra_displays: extras,
+            },
+        )
+        .await
+        .map_err(screen_recording_denied)?;
+        updates.trial = trial.take();
+        Ok(Some(Box::new(updates)))
+    }
+
+    /// The slow part of `updates()`: wake the displays, bring the virtual
+    /// display(s) to the session's layout, start capture.
+    async fn setup_updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates + Send>> {
+        // Reconnecting clients must not repeatedly request permission via SCK
+        // (or disturb the local layout for a session we cannot capture).
+        #[cfg(target_os = "macos")]
+        let trial = crate::permissions::Trial::begin()
+            .map_err(|_| anyhow::anyhow!(ScreenRecordingDenied))?;
+        // With the displays asleep ScreenCaptureKit lists none, so wake them
+        // first (only when asleep). The wait polls with thread::sleep; keep it
+        // off the task that also carries input and audio.
+        tokio::task::spawn_blocking(|| {
+            crate::virtual_display::wake_displays_and_wait(Duration::from_secs(2))
+        })
+        .await
+        .ok();
+        // `sync_virtual_display` is a sync block (no awaits) so the display
+        // mutex guard never lives across an await point (Send bound on the
+        // returned future).
+        let (width, height) = self.sync_virtual_display();
+        self.build_updates(
+            width,
+            height,
+            #[cfg(target_os = "macos")]
+            trial,
+        )
+        .await
+    }
+
     async fn build_updates(
         &mut self,
         width: u16,
         height: u16,
-    ) -> Result<Box<dyn RdpServerDisplayUpdates>> {
+        #[cfg(target_os = "macos")] mut trial: Option<crate::permissions::Trial>,
+    ) -> Result<Box<dyn RdpServerDisplayUpdates + Send>> {
+        // --multi-monitor with an adopted layout: one stream per monitor,
+        // composited (src/capture_multi.rs).
+        *self
+            .active_monitors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         #[cfg(target_os = "macos")]
-        let inner: Box<dyn RdpServerDisplayUpdates + Send> = Box::new(
-            macos::ScreenCaptureUpdates::start(
+        if let Some(inner) = self.build_multi_updates(&mut trial).await? {
+            return Ok(match self.session_tracker.clone() {
+                Some(tracker) => Box::new(CountedUpdates::new(inner, tracker)),
+                None => inner,
+            });
+        }
+        #[cfg(target_os = "macos")]
+        let inner: Box<dyn RdpServerDisplayUpdates + Send> = {
+            let mut updates = macos::ScreenCaptureUpdates::start(
                 width,
                 height,
                 self.fps,
                 self.display_id,
-                self.screen_size_pts,
-                self.cursor_scale,
+                self.cursor_scale * self.pointer_scale(width),
                 self.warp_cursor_home,
                 self.gfx.clone(),
                 self.keyframe_on_change,
                 self.click_signal.clone(),
                 self.flush_frames,
+                self.capture_nv12,
                 self.display_suppressed.clone(),
                 self.auto_size,
                 self.stretch,
                 self.desktop_size.clone(),
                 self.pending_resize.clone(),
                 self.suppress_next_adopt.clone(),
+                self.live_pointer_scale(),
             )
-            .await?,
-        );
+            .await
+            .map_err(screen_recording_denied)?;
+            updates.trial = trial;
+            Box::new(updates)
+        };
         #[cfg(not(target_os = "macos"))]
         let inner: Box<dyn RdpServerDisplayUpdates + Send> =
             Box::new(stub::StubUpdates::new(width, height)?);
@@ -879,9 +1943,17 @@ fn capture_scaling_mode(
     (force_full_frame, letterbox)
 }
 
+/// Whether SCK needs a 1/fps minimum frame interval. On a display refreshing
+/// no faster than `fps` (0.5 Hz slack so 59.94 counts as 60) the cap saves no
+/// frames but makes SCK hold each one back to its pacing slot, adding latency.
+/// An unknown refresh rate (0) keeps the cap.
+fn sck_needs_frame_cap(fps: u32, display_hz: f64) -> bool {
+    !(display_hz > 0.0 && display_hz <= f64::from(fps) + 0.5)
+}
+
 /// Split a rect into horizontal strips each ≤ [`MAX_BITMAP_UPDATE_PIXELS`].
 /// Returns the rect unchanged when it already fits.
-fn split_strips(x: u16, y: u16, w: u16, h: u16) -> Vec<(u16, u16, u16, u16)> {
+pub(crate) fn split_strips(x: u16, y: u16, w: u16, h: u16) -> Vec<(u16, u16, u16, u16)> {
     if w == 0 || h == 0 {
         return Vec::new();
     }
@@ -901,42 +1973,414 @@ fn split_strips(x: u16, y: u16, w: u16, h: u16) -> Vec<(u16, u16, u16, u16)> {
 }
 
 #[cfg(target_os = "macos")]
-mod macos {
+pub(crate) mod macos {
     use super::*;
 
-    use crate::sck_stream::SckStream;
     use anyhow::{anyhow, Context};
-    use screencapturekit::async_api::AsyncSCShareableContent;
-    use screencapturekit::cv::CVPixelBufferLockFlags;
+    use screencapturekit::cm::CMSampleBuffer;
+    use screencapturekit::cv::{CVPixelBuffer, CVPixelBufferLockFlags};
+    use screencapturekit::error::SCStreamErrorCode;
     use screencapturekit::prelude::{
-        PixelFormat as SckPixelFormat, SCContentFilter, SCStreamConfiguration, SCStreamOutputType,
+        CGRect, CMTime, PixelFormat as SckPixelFormat, SCContentFilter, SCDisplay, SCError,
+        SCStream, SCStreamConfiguration, SCStreamOutputType,
     };
+    use screencapturekit::stream::delegate_trait::ErrorHandler;
+
+    /// SCK's surface-pool depth: its default (3) plus one for the frame the
+    /// flush burst keeps retained (`ScreenCaptureUpdates::last_frame`), so
+    /// holding it doesn't shrink the headroom SCK had before.
+    pub(crate) const SCK_QUEUE_DEPTH: u32 = 4;
+
+    /// SCK's surface-pool depth in NV12 mode (its maximum). There the encoder
+    /// holds capture surfaces too — VideoToolbox retains each frame until it is
+    /// encoded — on top of the async buffer, the frame being handled, and the
+    /// retained flush frame.
+    const SCK_QUEUE_DEPTH_NV12: u32 = 8;
 
     /// How long the shared SuppressOutput flag must remain `true` before
     /// the gate engages. A real minimize lasts seconds-to-minutes and
     /// trips easily; backpressure flaps under heavy local CPU/IO last
     /// tens of ms and are filtered out. 1 second is comfortably between.
-    const SUPPRESS_DEBOUNCE: Duration = Duration::from_secs(1);
+    pub(crate) const SUPPRESS_DEBOUNCE: Duration = Duration::from_secs(1);
+    /// How long after a capture starts a pre-EGFX frame is kept for
+    /// re-sending over H.264. The pipeline is normally ready ~100-250 ms
+    /// after the first frame; this only bounds the copy for a client that
+    /// never opens the graphics channel.
+    const EGFX_PENDING_FRAME_WINDOW: Duration = Duration::from_secs(5);
 
-    /// What to capture, kept so a stream macOS stopped can be opened again.
-    struct CaptureTarget {
-        width: u16,
-        height: u16,
-        fps: u32,
-        display_id: Option<u32>,
-        auto_size: bool,
-        stretch: bool,
-        desktop_size: SharedDesktopSize,
+    /// Samples kept for a consumer that falls behind; the oldest is dropped.
+    const SAMPLE_BUFFER: usize = 4;
+
+    struct SampleQueue<S = CMSampleBuffer> {
+        samples: std::collections::VecDeque<S>,
+        /// What changed in samples dropped because the consumer fell behind.
+        lost: LostDamage,
+        stopped: bool,
+        stopped_by_user: bool,
+    }
+
+    impl<S> Default for SampleQueue<S> {
+        fn default() -> Self {
+            Self {
+                samples: std::collections::VecDeque::new(),
+                lost: LostDamage::Nothing,
+                stopped: false,
+                stopped_by_user: false,
+            }
+        }
+    }
+
+    /// What `SampleQueue` needs from a sample when it has to drop one.
+    trait SampleDamage {
+        /// False for an idle sample, which changed nothing.
+        fn changed(&self) -> bool;
+        /// The sample's dirty rects (`None`: unknown).
+        fn damage(&self) -> Option<Vec<CGRect>>;
+    }
+
+    impl SampleDamage for CMSampleBuffer {
+        fn changed(&self) -> bool {
+            self.frame_status().is_none_or(|s| s.has_content())
+        }
+        fn damage(&self) -> Option<Vec<CGRect>> {
+            self.dirty_rects()
+        }
+    }
+
+    impl<S: SampleDamage> SampleQueue<S> {
+        /// Queue a sample from SCK, dropping the oldest when the consumer has
+        /// fallen behind and keeping what it changed.
+        fn push(&mut self, sample: S) {
+            if self.samples.len() >= SAMPLE_BUFFER {
+                if let Some(dropped) = self.samples.pop_front() {
+                    // Once the next frame goes out whole, rects add nothing.
+                    if dropped.changed() && !self.lost.is_full() {
+                        self.lost.add(dropped.damage());
+                    }
+                }
+            }
+            self.samples.push_back(sample);
+        }
+
+        /// The oldest queued sample, with what changed in samples dropped
+        /// before it.
+        fn pop(&mut self) -> Option<(S, LostDamage)> {
+            let sample = self.samples.pop_front()?;
+            Some((sample, std::mem::take(&mut self.lost)))
+        }
+    }
+
+    /// Past this many lost rects, the next legacy frame goes out whole.
+    const MAX_LOST_RECTS: usize = 64;
+
+    /// The changed areas of samples dropped before the consumer saw them.
+    /// SCK's dirty rects only describe the change from the frame before, so
+    /// a dropped sample's areas must be sent with the next one, or the
+    /// legacy (bitmap) path leaves those areas stale on the client until
+    /// something else changes there. (EGFX sends whole frames and doesn't
+    /// need this.)
+    #[derive(Debug, Default, PartialEq)]
+    pub(crate) enum LostDamage {
+        #[default]
+        Nothing,
+        Rects(Vec<CGRect>),
+        /// A dropped sample had no dirty rects: send the whole frame.
+        Full,
+    }
+
+    impl LostDamage {
+        fn is_full(&self) -> bool {
+            matches!(self, Self::Full)
+        }
+
+        /// Record the dirty rects of a dropped sample (`None`: unknown).
+        fn add(&mut self, rects: Option<Vec<CGRect>>) {
+            *self = match (std::mem::take(self), rects) {
+                (Self::Full, _) | (_, None) => Self::Full,
+                (Self::Nothing, Some(all)) => Self::capped(all),
+                (Self::Rects(mut all), Some(r)) => {
+                    all.extend(r);
+                    Self::capped(all)
+                }
+            };
+        }
+
+        fn capped(all: Vec<CGRect>) -> Self {
+            if all.len() > MAX_LOST_RECTS {
+                Self::Full
+            } else {
+                Self::Rects(all)
+            }
+        }
+
+        /// Fold in damage lost earlier.
+        fn absorb(&mut self, other: LostDamage) {
+            match other {
+                Self::Nothing => {}
+                Self::Full => self.add(None),
+                Self::Rects(r) => self.add(Some(r)),
+            }
+        }
+
+        /// The rects to send for a sample whose own dirty rects are
+        /// `current`, adding what was lost before it. `None` means the
+        /// whole frame.
+        fn merge(self, current: Option<Vec<CGRect>>) -> Option<Vec<CGRect>> {
+            match (self, current) {
+                (Self::Full, _) | (_, None) => None,
+                (Self::Nothing, current) => current,
+                (Self::Rects(mut lost), Some(current)) => {
+                    lost.extend(current);
+                    Some(lost)
+                }
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct Samples {
+        queue: std::sync::Mutex<SampleQueue>,
+        ready: tokio::sync::Notify,
+    }
+
+    /// An SCK display capture whose `next()` returns `None` once SCK stops it.
+    /// `AsyncSCStream` has no delegate, so a stream SCK stops (its display went
+    /// away, as on display sleep) would leave `next()` pending forever.
+    pub(crate) struct DisplayStream {
+        stream: SCStream,
+        samples: Arc<Samples>,
+    }
+
+    impl DisplayStream {
+        /// Stops the capture. Dropping a `DisplayStream` doesn't: the crate's
+        /// `SCStream` drop only releases its reference, and a capture left
+        /// running keeps its slot (leaked streams starve capture).
+        pub(crate) fn stop(&self) {
+            let _ = self.stream.stop_capture();
+        }
+
+        pub(crate) fn start(
+            display: &SCDisplay,
+            config: &SCStreamConfiguration,
+        ) -> Result<Self, SCError> {
+            let filter = SCContentFilter::create()
+                .with_display(display)
+                .with_excluding_windows(&[])
+                .build();
+            let samples = Arc::new(Samples::default());
+            let on_stop = Arc::clone(&samples);
+            let mut stream = SCStream::new_with_delegate(
+                &filter,
+                config,
+                ErrorHandler::new(move |error| {
+                    tracing::warn!(%error, "SCK stopped the capture");
+                    let by_user = matches!(
+                        error,
+                        SCError::SCStreamError {
+                            code: SCStreamErrorCode::UserStopped,
+                            ..
+                        }
+                    );
+                    {
+                        let mut q = on_stop.queue.lock().unwrap();
+                        q.stopped = true;
+                        q.stopped_by_user = by_user;
+                    }
+                    on_stop.ready.notify_one();
+                }),
+            );
+            let on_sample = Arc::clone(&samples);
+            stream.add_output_handler(
+                move |sample, _| {
+                    on_sample.queue.lock().unwrap().push(sample);
+                    on_sample.ready.notify_one();
+                },
+                SCStreamOutputType::Screen,
+            );
+            stream.start_capture()?;
+            Ok(Self { stream, samples })
+        }
+
+        /// Whether the person at the Mac ended the capture from the system UI.
+        fn stopped_by_user(&self) -> bool {
+            self.samples.queue.lock().unwrap().stopped_by_user
+        }
+
+        /// The next sample, with what changed in samples dropped before it.
+        pub(crate) async fn next(&self) -> Option<(CMSampleBuffer, LostDamage)> {
+            loop {
+                {
+                    let mut q = self.samples.queue.lock().unwrap();
+                    if let Some(next) = q.pop() {
+                        return Some(next);
+                    }
+                    if q.stopped {
+                        return None;
+                    }
+                }
+                self.samples.ready.notified().await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod lost_damage_tests {
+        use super::*;
+
+        fn r(x: f64) -> CGRect {
+            CGRect {
+                x,
+                y: 0.0,
+                width: 10.0,
+                height: 10.0,
+            }
+        }
+
+        /// A stand-in for an SCK sample: its dirty rects, or `None` for an
+        /// idle sample.
+        struct Fake(Option<Option<Vec<CGRect>>>);
+
+        impl SampleDamage for Fake {
+            fn changed(&self) -> bool {
+                self.0.is_some()
+            }
+            fn damage(&self) -> Option<Vec<CGRect>> {
+                self.0.clone().flatten()
+            }
+        }
+
+        fn fake(x: f64) -> Fake {
+            Fake(Some(Some(vec![r(x)])))
+        }
+
+        #[test]
+        fn a_sample_dropped_from_a_full_queue_reaches_the_next_frames_update() {
+            let mut q = SampleQueue::<Fake>::default();
+            for x in 1..=SAMPLE_BUFFER {
+                q.push(fake(x as f64));
+            }
+            // The consumer fell behind: the oldest (x = 1) is dropped.
+            q.push(fake(9.0));
+
+            let (sample, lost) = q.pop().unwrap();
+            assert_eq!(sample.damage(), Some(vec![r(2.0)]));
+            assert_eq!(lost.merge(sample.damage()), Some(vec![r(1.0), r(2.0)]));
+            // Taken once: the following frames carry only their own rects.
+            let (sample, lost) = q.pop().unwrap();
+            assert_eq!(lost.merge(sample.damage()), Some(vec![r(3.0)]));
+        }
+
+        /// A full queue whose oldest sample is `first`, then one more push.
+        fn overflow(first: Fake) -> SampleQueue<Fake> {
+            let mut q = SampleQueue::<Fake>::default();
+            q.push(first);
+            for x in 2..=SAMPLE_BUFFER {
+                q.push(fake(x as f64));
+            }
+            q.push(fake(9.0));
+            q
+        }
+
+        #[test]
+        fn dropping_an_idle_sample_loses_nothing() {
+            assert_eq!(overflow(Fake(None)).lost, LostDamage::Nothing);
+        }
+
+        #[test]
+        fn dropping_a_sample_with_unknown_rects_sends_the_next_frame_whole() {
+            let (sample, lost) = overflow(Fake(Some(None))).pop().unwrap();
+            assert_eq!(lost.merge(sample.damage()), None);
+        }
+
+        #[test]
+        fn once_the_next_frame_goes_whole_further_drops_are_not_inspected() {
+            struct Unread;
+            impl SampleDamage for Unread {
+                fn changed(&self) -> bool {
+                    true
+                }
+                fn damage(&self) -> Option<Vec<CGRect>> {
+                    panic!("rects read after the lost damage was already Full")
+                }
+            }
+            let mut q = SampleQueue::<Unread> {
+                lost: LostDamage::Full,
+                ..Default::default()
+            };
+            for _ in 0..=SAMPLE_BUFFER {
+                q.push(Unread);
+            }
+            assert_eq!(q.lost, LostDamage::Full);
+        }
+
+        #[test]
+        fn a_dropped_samples_rects_go_out_with_the_next_frame() {
+            let mut lost = LostDamage::default();
+            lost.add(Some(vec![r(1.0)]));
+            lost.add(Some(vec![r(2.0)]));
+            assert_eq!(
+                lost.merge(Some(vec![r(3.0)])),
+                Some(vec![r(1.0), r(2.0), r(3.0)])
+            );
+        }
+
+        #[test]
+        fn nothing_lost_keeps_the_frames_own_rects() {
+            assert_eq!(
+                LostDamage::Nothing.merge(Some(vec![r(3.0)])),
+                Some(vec![r(3.0)])
+            );
+            assert_eq!(LostDamage::Nothing.merge(None), None);
+        }
+
+        #[test]
+        fn unknown_or_too_much_lost_damage_sends_the_whole_frame() {
+            let mut lost = LostDamage::default();
+            lost.add(Some(vec![r(1.0)]));
+            lost.add(None);
+            assert_eq!(lost, LostDamage::Full);
+            lost.add(Some(vec![r(2.0)]));
+            assert_eq!(lost.merge(Some(vec![r(3.0)])), None);
+
+            let mut many = LostDamage::default();
+            many.add(Some(vec![r(1.0); MAX_LOST_RECTS + 1]));
+            assert_eq!(many, LostDamage::Full);
+
+            let mut lost = LostDamage::default();
+            lost.add(Some(vec![r(1.0)]));
+            assert_eq!(lost.merge(None), None);
+        }
+
+        #[test]
+        fn absorb_accumulates_across_consumer_skips() {
+            let mut acc = LostDamage::default();
+            acc.absorb(LostDamage::Rects(vec![r(1.0)]));
+            acc.absorb(LostDamage::Nothing);
+            acc.absorb(LostDamage::Rects(vec![r(2.0)]));
+            assert_eq!(acc, LostDamage::Rects(vec![r(1.0), r(2.0)]));
+            acc.absorb(LostDamage::Full);
+            assert_eq!(acc, LostDamage::Full);
+        }
     }
 
     pub struct ScreenCaptureUpdates {
-        stream: SckStream,
-        target: CaptureTarget,
+        pub(super) trial: Option<crate::permissions::Trial>,
+        stream: DisplayStream,
+        /// What `stream` captures, kept to reopen it after SCK stops it.
+        display_id: u32,
+        /// Whether `display_id` is the virtual display, which can come back under a new id.
+        follows_virtual_display: bool,
+        size_px: (u32, u32),
+        stream_config: SCStreamConfiguration,
         pending: std::collections::VecDeque<DisplayUpdate>,
         // Force a full-frame seed on the first sample so the client's
         // bitmap cache starts in a known-good state; SCK's dirty rects
         // for frame 0 may not cover everything.
         seeded: bool,
+        // The "first frame delivered" debug line has been logged for this
+        // capture stream. Separate from `seeded`, which on the EGFX path stays
+        // false until the encoder takes a frame, so the line repeated per frame.
+        first_frame_logged: bool,
         // When the configured desktop size differs from the Mac's native
         // display, SCK scales the output internally but emits dirty rects
         // in *source* coordinates — they don't line up with the output
@@ -955,7 +2399,7 @@ mod macos {
         /// watch) still animate — just at ~15 fps (the identity-gate variant
         /// froze them entirely; see the cursor-animation feedback note).
         last_cursor_poll: Option<Instant>,
-        /// EGFX/H.264 frame sink; `None` unless `--enable-h264`.
+        /// EGFX/H.264 frame sink; `None` with `--no-h264`.
         gfx: Option<crate::h264::Gfx>,
         /// On-demand-keyframe tuning (`--keyframe-on-change`). When disabled, no
         /// dirty-area work is done for keyframe decisions.
@@ -985,13 +2429,36 @@ mod macos {
         /// `flush_frames` times to push it through within a couple of frame
         /// intervals. Stays 0 (no-op) on the legacy bitmap path.
         flush_remaining: u32,
-        /// Last BGRA frame submitted to EGFX, reused across frames (no per-frame
-        /// realloc) and re-encoded as cheap skip-P-frames during a flush burst.
-        last_frame: Vec<u8>,
-        last_stride: usize,
+        /// Last frame submitted to EGFX, re-encoded as cheap skip-P-frames
+        /// during a flush burst. Held as a retained SCK pixel buffer rather
+        /// than a byte copy: copying the whole frame after every submit was
+        /// ~20% of macrdp's CPU at a large virtual display, and the flush
+        /// path only reads it on the few idle-edge ticks. Holding it pins one
+        /// surface of SCK's pool, which is why the stream's queue depth is
+        /// one above SCK's default (see `SCK_QUEUE_DEPTH`).
+        last_frame: Option<CVPixelBuffer>,
+        /// Color limit for the lossless text refinement (see
+        /// `crate::refine::color_share`): looser when SCK scales the picture.
+        refine_color_share: usize,
+        /// A frame captured while the EGFX pipeline was still being negotiated
+        /// is waiting in `last_frame` to be re-sent over H.264 once it comes up
+        /// (see `promote_frame_to_egfx`).
+        egfx_pending_frame: bool,
+        /// When this capture started; bounds how long a frame is held for
+        /// `egfx_pending_frame` (a client that never opens the graphics
+        /// channel would otherwise have every legacy frame retained), and the
+        /// legacy hold of `Gfx::hold_legacy` is measured from it.
+        started_at: Instant,
+        /// Capturing NV12 for the encoder (`--capture-nv12`). Frames that still
+        /// ship as legacy bitmaps (before EGFX is ready, or a client without
+        /// AVC) are converted back to BGRA on the CPU.
+        nv12: bool,
+        /// BGRA converted from an NV12 frame for the legacy bitmap path.
+        /// Reused across frames; stays empty unless that path runs.
+        nv12_bgra: Vec<u8>,
         /// Shared "client minimized" flag — see [`super::CaptureDisplay::display_suppressed`].
         /// `None` disables the gate.
-        display_suppressed: Option<Arc<AtomicBool>>,
+        display_suppressed: Option<SuppressedFlag>,
         /// Last observed value of `display_suppressed`, used to detect the
         /// false→true→false transition. On the un-suppress edge we force an
         /// IDR keyframe so the client resumes from a fresh reference frame
@@ -1022,6 +2489,15 @@ mod macos {
         /// "client is fully wired up" signal that's stricter than just
         /// "connected" but cheap to maintain.
         first_egfx_frame_sent: bool,
+        /// `last_frame` holds a frame captured while EGFX was still being
+        /// negotiated (legacy hold) and not yet sent anywhere. SCK sends
+        /// nothing more on a static screen, so the loop submits this frame to
+        /// EGFX once it is ready, or sends it as a legacy update when the hold
+        /// ends without EGFX.
+        held_frame: bool,
+        /// Changes from samples whose areas weren't sent yet (dropped by the
+        /// sample buffer or skipped here); added to the next legacy frame.
+        lost_damage: LostDamage,
         /// When capturing a virtual display, the RDP session drives the cursor
         /// into that display's slot of the global coordinate space (to the
         /// right of / beyond the physical panels). On disconnect the cursor is
@@ -1050,41 +2526,249 @@ mod macos {
         /// reactivation's `request_initial_size` call doesn't re-adopt
         /// whatever size the client's Confirm Active echoes.
         suppress_next_adopt: Arc<AtomicBool>,
+        /// See `CaptureDisplay::live_pointer_scale`, plus the scale last
+        /// applied to `cursor`.
+        live_pointer_scale: Option<(Arc<std::sync::atomic::AtomicU32>, f64)>,
+        applied_pointer_scale: u32,
     }
 
-    impl CaptureTarget {
-        /// Start a stream on the target display as it is now. Also returns
-        /// whether every tick must send a full frame.
-        async fn open(&self) -> Result<(SckStream, bool)> {
-            let (width, height) = (self.width, self.height);
-            let content = AsyncSCShareableContent::get()
+    /// Finds `target` in SCK's list, retrying while SCK trails WindowServer.
+    pub(crate) async fn find_sck_display(
+        target: u32,
+    ) -> Result<screencapturekit::shareable_content::SCDisplay> {
+        let mut attempt = 0;
+        loop {
+            let content = shareable_content_for_displays()
                 .await
                 .map_err(|e| anyhow!("AsyncSCShareableContent::get failed (likely Screen Recording permission denied): {e:?}"))?;
-
             let displays = content.displays();
-            let display = match self.display_id {
-                Some(id) => displays
-                    .iter()
-                    .find(|d| d.display_id() == id)
-                    .with_context(|| {
-                        format!(
-                            "SCK enumeration has no display with id={id} — the \
-                             virtual display didn't register, or the WindowServer \
-                             hasn't picked it up yet. SCK sees: [{}]",
-                            displays
-                                .iter()
-                                .map(|d| format!(
-                                    "id={} {}x{}",
-                                    d.display_id(),
-                                    d.width(),
-                                    d.height()
-                                ))
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    })?,
-                None => displays.first().context("no displays available")?,
+            let id = crate::virtual_display::current_id(target);
+            if let Some(d) = displays.iter().find(|d| d.display_id() == id) {
+                if attempt > 0 {
+                    tracing::info!(
+                        display_id = id,
+                        attempt,
+                        "SCK listed the display after retrying"
+                    );
+                }
+                return Ok(d.clone());
+            }
+            let seen = displays
+                .iter()
+                .map(|d| format!("id={} {}x{}", d.display_id(), d.width(), d.height()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let Some(delay) = sck_retry_delay(attempt) else {
+                return Err(DisplayMissing { id, seen }.into());
             };
+            tracing::debug!(
+                display_id = id,
+                attempt,
+                seen,
+                "SCK doesn't list the display yet; retrying"
+            );
+            tokio::time::sleep(delay).await;
+            attempt += 1;
+        }
+    }
+
+    impl ScreenCaptureUpdates {
+        /// Once H.264 is up, re-send the frame captured before it was, and
+        /// drop the legacy bitmap strips still queued for that frame.
+        ///
+        /// The first frame of a connection is usually captured ~100 ms before
+        /// the EGFX channel is ready, so it goes out as legacy bitmaps: up to
+        /// eight 1280x720 strips at 3456x2168. Over a WAN those strips took
+        /// 38-68 s to send, and the H.264 stream waited behind them, so the
+        /// desktop painted strip by strip. The client draws the H.264 surface
+        /// over the whole desktop anyway, so the unsent strips are dropped.
+        fn promote_frame_to_egfx(&mut self) {
+            if !self.egfx_pending_frame {
+                return;
+            }
+            let Some(gfx) = self.gfx.as_ref() else {
+                self.egfx_pending_frame = false;
+                return;
+            };
+            if !gfx.pipeline_ready() {
+                if !gfx.pipeline_pending() {
+                    self.egfx_pending_frame = false; // declined, or the client left
+                }
+                return;
+            }
+            let queued = self.pending.len();
+            self.pending
+                .retain(|update| !matches!(update, DisplayUpdate::Bitmap(_)));
+            let Some(pb) = self.last_frame.as_ref() else {
+                self.egfx_pending_frame = false;
+                return;
+            };
+            match submit_to_gfx(gfx, pb, self.nv12, true, false) {
+                Ok(true) => {
+                    self.egfx_pending_frame = false;
+                    self.seeded = true;
+                    self.first_egfx_frame_sent = true;
+                    self.flush_remaining = self.flush_frames;
+                    tracing::info!(
+                        dropped_bitmap_updates = queued - self.pending.len(),
+                        "EGFX ready — re-sent the pre-EGFX frame over H.264"
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    self.egfx_pending_frame = false;
+                    tracing::warn!(error = ?e, "EGFX submit_bgra failed");
+                }
+            }
+        }
+    }
+
+    impl ScreenCaptureUpdates {
+        /// When the lossless text refinement wants to run (see
+        /// `Gfx::refine_due`). Never in NV12 mode (the refinement needs the
+        /// BGRA picture) or without a kept frame.
+        fn refine_due(&self) -> Option<Instant> {
+            if self.nv12 || self.last_frame.is_none() {
+                return None;
+            }
+            self.gfx
+                .as_ref()
+                .and_then(|g| g.refine_due(self.frame_interval))
+        }
+
+        /// Run one lossless text refinement step on the kept last frame (see
+        /// `Gfx::refine_step`).
+        fn refine_step(&self) {
+            let (Some(gfx), Some(pb)) = (self.gfx.as_ref(), self.last_frame.as_ref()) else {
+                return;
+            };
+            let Ok(guard) = pb.lock(CVPixelBufferLockFlags::READ_ONLY) else {
+                return;
+            };
+            let (Ok(w), Ok(h)) = (u16::try_from(guard.width()), u16::try_from(guard.height()))
+            else {
+                return;
+            };
+            gfx.refine_step(
+                guard.as_slice(),
+                guard.bytes_per_row(),
+                (w, h),
+                self.refine_color_share,
+            );
+        }
+
+        /// The SCK stream sent no frame for one interval while a frame is held
+        /// for the EGFX negotiation (`held_frame`): submit it to EGFX if EGFX
+        /// is ready now, keep holding it while the hold lasts, or send it as a
+        /// full legacy picture once the hold ends without EGFX.
+        fn send_held_frame(&mut self) {
+            let (Some(gfx), Some(pb)) = (self.gfx.as_ref(), self.last_frame.as_ref()) else {
+                self.held_frame = false;
+                return;
+            };
+            // `submit_to_gfx` hands the buffer over as NV12 or locks it as BGRA,
+            // matching the capture format (`--capture-nv12`).
+            match submit_to_gfx(gfx, pb, self.nv12, true, false) {
+                Ok(true) => {
+                    self.held_frame = false;
+                    self.seeded = true;
+                    self.first_egfx_frame_sent = true;
+                    self.flush_remaining = self.flush_frames;
+                    tracing::debug!("EGFX ready — submitted the frame held during the negotiation");
+                }
+                Ok(false) if gfx.hold_legacy(self.started_at) => {}
+                Ok(false) => {
+                    // Hold over without EGFX: send the held frame as a full
+                    // legacy picture (converted back to BGRA in NV12 mode).
+                    self.held_frame = false;
+                    let guard = match pb.lock(CVPixelBufferLockFlags::READ_ONLY) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            tracing::warn!(error = ?e, "held frame: CVPixelBuffer::lock failed");
+                            return;
+                        }
+                    };
+                    let (Ok(w), Ok(h)) =
+                        (u16::try_from(guard.width()), u16::try_from(guard.height()))
+                    else {
+                        return;
+                    };
+                    let (src, stride): (&[u8], usize) = if self.nv12 {
+                        if let Err(e) = nv12_to_bgra(&guard, &mut self.nv12_bgra) {
+                            tracing::warn!(error = ?e, "held frame: NV12 to BGRA failed");
+                            return;
+                        }
+                        (&self.nv12_bgra, usize::from(w) * 4)
+                    } else {
+                        (guard.as_slice(), guard.bytes_per_row())
+                    };
+                    for (sx, sy, sw, sh) in split_strips(0, 0, w, h) {
+                        if let Some(update) = rect_update(src, stride, sx, sy, sw, sh) {
+                            self.pending.push_back(update);
+                        }
+                    }
+                    self.seeded = true;
+                    // EGFX may still come up after the hold: keep the frame
+                    // (already in `last_frame`) for `promote_frame_to_egfx`.
+                    if gfx.pipeline_pending()
+                        && self.started_at.elapsed() < EGFX_PENDING_FRAME_WINDOW
+                    {
+                        self.egfx_pending_frame = true;
+                    }
+                    tracing::debug!("legacy hold over — sent the held frame as legacy");
+                }
+                Err(e) => {
+                    self.held_frame = false;
+                    tracing::warn!(error = ?e, "EGFX held-frame submit failed");
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub async fn start(
+            width: u16,
+            height: u16,
+            fps: u32,
+            target_display_id: Option<u32>,
+            cursor_scale_multiplier: f64,
+            warp_cursor_home: bool,
+            gfx: Option<crate::h264::Gfx>,
+            keyframe_on_change: KeyframeOnChange,
+            click_signal: Option<ClickSignal>,
+            flush_frames: u32,
+            capture_nv12: bool,
+            display_suppressed: Option<SuppressedFlag>,
+            auto_size: bool,
+            stretch: bool,
+            desktop_size: SharedDesktopSize,
+            pending_resize: PendingResize,
+            suppress_next_adopt: Arc<AtomicBool>,
+            live_pointer_scale: Option<(Arc<std::sync::atomic::AtomicU32>, f64)>,
+        ) -> Result<Self> {
+            let display = match target_display_id {
+                Some(id) => find_sck_display(id).await?,
+                None => {
+                    let content = shareable_content_for_displays()
+                        .await
+                        .map_err(|e| anyhow!("AsyncSCShareableContent::get failed (likely Screen Recording permission denied): {e:?}"))?;
+                    let displays = content.displays();
+                    // Mirror mode: follow the main display, as input does.
+                    let ids: Vec<u32> = displays.iter().map(|d| d.display_id()).collect();
+                    let main_id = core_graphics::display::CGDisplay::main().id;
+                    let index = super::mirror_display_index(&ids, main_id)
+                        .context("no displays available")?;
+                    if ids.len() > 1 {
+                        tracing::info!(
+                            mirrored = ids[index],
+                            main = main_id,
+                            sck_displays = ?ids,
+                            "multiple displays: mirroring the main display"
+                        );
+                    }
+                    displays[index].clone()
+                }
+            };
+            let display = &display;
 
             let native_w = u16::try_from(display.width()).context("display width > u16")?;
             let native_h = u16::try_from(display.height()).context("display height > u16")?;
@@ -1095,18 +2779,22 @@ mod macos {
             // framebuffer. Only a size matching neither (explicit
             // --width/--height that asks SCK to scale) forces full frames,
             // because then dirty-rects arrive in source coords and misalign.
-            let (backing_w, backing_h) = {
-                use core_graphics::display::CGDisplay;
-                CGDisplay::new(display.display_id())
-                    .display_mode()
-                    .and_then(|m| {
-                        Some((
-                            u16::try_from(m.pixel_width()).ok()?,
-                            u16::try_from(m.pixel_height()).ok()?,
-                        ))
-                    })
-                    .unwrap_or((native_w, native_h))
-            };
+            let mode = core_graphics::display::CGDisplay::new(display.display_id()).display_mode();
+            let (backing_w, backing_h) =
+                if crate::virtual_display::is_hidpi_virtual_display(display.display_id()) {
+                    // `CGDisplayCopyDisplayMode` returns nothing for a virtual
+                    // display, so the HiDPI vd's 2× backing is derived here.
+                    (native_w.saturating_mul(2), native_h.saturating_mul(2))
+                } else {
+                    mode.as_ref()
+                        .and_then(|m| {
+                            Some((
+                                u16::try_from(m.pixel_width()).ok()?,
+                                u16::try_from(m.pixel_height()).ok()?,
+                            ))
+                        })
+                        .unwrap_or((native_w, native_h))
+                };
             // See `capture_scaling_mode`: full frames when SCK scales (configured
             // size matches neither native points nor backing pixels), and
             // letterbox vs stretch on the auto-size path.
@@ -1114,10 +2802,16 @@ mod macos {
                 (native_w, native_h),
                 (backing_w, backing_h),
                 (width, height),
-                self.auto_size,
-                self.stretch,
+                auto_size,
+                stretch,
             );
-            self.desktop_size.set_letterbox(letterbox);
+            desktop_size.set_letterbox(letterbox);
+            let refine_color_share =
+                crate::refine::color_share(crate::refine::capture_pixel_scale(
+                    (width, height),
+                    (backing_w, backing_h),
+                    letterbox,
+                ));
             if force_full_frame {
                 tracing::warn!(
                     requested_w = width,
@@ -1133,16 +2827,33 @@ mod macos {
                 );
             }
 
-            let filter = SCContentFilter::create()
-                .with_display(display)
-                .with_excluding_windows(&[])
-                .build();
+            // A connection whose client already declined EGFX (a resize
+            // rebuilds this) gets every frame as a bitmap: see `leave_nv12`.
+            let nv12 = capture_nv12 && gfx.as_ref().is_some_and(|g| !g.egfx_declined());
+            if nv12 {
+                tracing::info!(
+                    "capture: ScreenCaptureKit delivers full-range BT.709 NV12 to the \
+                     encoder (--capture-nv12, experimental)"
+                );
+            }
+            let display_hz = mode.map_or(0.0, |m| m.refresh_rate());
+            let frame_cap = sck_needs_frame_cap(fps, display_hz);
+            tracing::debug!(display_hz, fps, frame_cap, "SCK frame cap");
+            let min_frame_interval = if frame_cap {
+                CMTime::new(1, fps as i32)
+            } else {
+                CMTime::new(0, 1)
+            };
 
             let config = SCStreamConfiguration::new()
                 .with_width(u32::from(width))
                 .with_height(u32::from(height))
-                .with_pixel_format(SckPixelFormat::BGRA)
-                .with_fps(self.fps)
+                .with_pixel_format(if nv12 {
+                    SckPixelFormat::YCbCr_420f
+                } else {
+                    SckPixelFormat::BGRA
+                })
+                .with_minimum_frame_interval(&min_frame_interval)
                 // Hide the macOS cursor in the captured framebuffer; we forward
                 // it separately as RGBAPointer so the client renders its own
                 // (real-shape) cursor without doubling up.
@@ -1164,87 +2875,21 @@ mod macos {
                 // source scales to the output either way; `preserves_aspect_ratio`
                 // is the knob that picks letterbox vs stretch.
                 .with_scales_to_fit(true)
-                .with_preserves_aspect_ratio(letterbox);
+                .with_preserves_aspect_ratio(letterbox)
+                .with_queue_depth(if nv12 {
+                    SCK_QUEUE_DEPTH_NV12
+                } else {
+                    SCK_QUEUE_DEPTH
+                });
+            // The encoder's NV12 is BT.709 (the session is tagged 709), and the
+            // BGRA path converts with that matrix too, so ask SCK for the same.
+            if nv12 {
+                set_color_matrix_709(&config);
+                tracing::debug!(color_matrix = ?config.color_matrix(), "capture: NV12 colour matrix");
+            }
 
-            let stream = SckStream::start(&filter, &config, 4, SCStreamOutputType::Screen)
+            let stream = DisplayStream::start(display, &config)
                 .map_err(|e| anyhow!("SCStream::start_capture failed: {e:?}"))?;
-            tracing::debug!(
-                native_w,
-                native_h,
-                backing_w,
-                backing_h,
-                "capture stream opened"
-            );
-            Ok((stream, force_full_frame))
-        }
-    }
-
-    impl ScreenCaptureUpdates {
-        /// macOS stopped the stream. Keep trying until a display can be
-        /// captured again: with the lid closed there may be none for hours.
-        /// Returns `false` if the person at the Mac stopped it, which must end
-        /// the session instead of being overridden.
-        async fn reopen_stream(&mut self) -> bool {
-            if self.stream.stopped_by_user() {
-                tracing::warn!("screen capture was stopped by the user; ending the session");
-                return false;
-            }
-            let mut wait = Duration::from_millis(250);
-            loop {
-                tokio::time::sleep(wait).await;
-                match self.target.open().await {
-                    Ok((stream, force_full_frame)) => {
-                        self.stream = stream;
-                        self.force_full_frame = force_full_frame;
-                        self.seeded = false;
-                        self.flush_remaining = 0;
-                        if let Some(gfx) = self.gfx.as_ref() {
-                            gfx.force_keyframe();
-                        }
-                        tracing::info!("screen capture restarted");
-                        return true;
-                    }
-                    Err(e) => {
-                        wait = (wait * 2).min(Duration::from_secs(5));
-                        tracing::warn!(
-                            error = format!("{e:#}"),
-                            "screen capture restart failed; retrying"
-                        );
-                    }
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        pub async fn start(
-            width: u16,
-            height: u16,
-            fps: u32,
-            target_display_id: Option<u32>,
-            screen_size_pts: (f64, f64),
-            cursor_scale_multiplier: f64,
-            warp_cursor_home: bool,
-            gfx: Option<crate::h264::Gfx>,
-            keyframe_on_change: KeyframeOnChange,
-            click_signal: Option<ClickSignal>,
-            flush_frames: u32,
-            display_suppressed: Option<Arc<AtomicBool>>,
-            auto_size: bool,
-            stretch: bool,
-            desktop_size: SharedDesktopSize,
-            pending_resize: PendingResize,
-            suppress_next_adopt: Arc<AtomicBool>,
-        ) -> Result<Self> {
-            let target = CaptureTarget {
-                width,
-                height,
-                fps,
-                display_id: target_display_id,
-                auto_size,
-                stretch,
-                desktop_size: desktop_size.clone(),
-            };
-            let (stream, force_full_frame) = target.open().await?;
 
             // Cursor scale = session framebuffer px ÷ display backing px.
             // SkyLight hands the cursor back at the display's backing pixels;
@@ -1260,14 +2905,21 @@ mod macos {
             // native pixels while upscaling the desktop image to their window,
             // which can make a native-size pointer look small. Clamped to a
             // sane band; the hotspot stays accurate at any value.
+            // On the HiDPI virtual display the multiplier already includes
+            // the pointer enlargement (`CaptureDisplay::pointer_scale`).
             let cursor_scale = cursor_scale_multiplier.clamp(0.1, 8.0);
             tracing::debug!(
+                native_w,
+                native_h,
+                backing_w,
+                backing_h,
                 session_w = width,
                 session_h = height,
                 cursor_scale,
                 "cursor pointer scaling"
             );
-            let cursor = CursorState::new(width, height, screen_size_pts, cursor_scale)?;
+            let cursor =
+                CursorState::new(desktop_size.clone(), display.display_id(), cursor_scale)?;
             let frame_interval = Duration::from_secs_f64(1.0 / f64::from(fps.max(1)));
 
             // Reset the cross-connection suppress flag — the `Arc<AtomicBool>`
@@ -1278,14 +2930,19 @@ mod macos {
             // default; the gate then trips correctly when the new client's
             // own SuppressOutput PDU lands.
             if let Some(flag) = display_suppressed.as_ref() {
-                flag.store(false, Ordering::Relaxed);
+                flag.clear();
             }
 
             Ok(Self {
+                trial: None,
                 stream,
-                target,
+                display_id: display.display_id(),
+                follows_virtual_display: target_display_id.is_some(),
+                size_px: (u32::from(width), u32::from(height)),
+                stream_config: config,
                 pending: std::collections::VecDeque::new(),
                 seeded: false,
+                first_frame_logged: false,
                 force_full_frame,
                 cursor,
                 last_cursor_poll: None,
@@ -1296,23 +2953,344 @@ mod macos {
                 frame_interval,
                 flush_frames,
                 flush_remaining: 0,
-                last_frame: Vec::new(),
-                last_stride: 0,
+                last_frame: None,
+                refine_color_share,
+                egfx_pending_frame: false,
+                started_at: Instant::now(),
+                nv12,
+                nv12_bgra: Vec::new(),
                 display_suppressed,
                 was_suppressed: false,
                 suppressed_since: None,
                 first_egfx_frame_sent: false,
+                held_frame: false,
+                lost_damage: LostDamage::Nothing,
                 warp_cursor_home,
                 pending_resize,
                 desktop_size,
                 suppress_next_adopt,
+                applied_pointer_scale: live_pointer_scale
+                    .as_ref()
+                    .map_or(0, |(cell, _)| cell.load(Ordering::Relaxed)),
+                live_pointer_scale,
             })
         }
+
+        /// Switches the capture from NV12 to BGRA once the client has declined
+        /// EGFX (no AVC420, e.g. the iOS Windows App). NV12 keeps colour at
+        /// half resolution, which H.264 discards anyway, but such a client
+        /// gets every frame as a bitmap, where it shows as soft text: on a
+        /// phone-sized session it was visibly blurry. One-way; capture starts
+        /// in NV12 because the capabilities arrive after it has started.
+        async fn leave_nv12(&mut self) -> Result<()> {
+            if !self.nv12 || !self.gfx.as_ref().is_some_and(|g| g.egfx_declined()) {
+                return Ok(());
+            }
+            let display = match find_sck_display(self.display_id).await {
+                Ok(d) => d,
+                Err(e) => {
+                    // NV12 still works meanwhile (converted back); try again
+                    // on the next loop.
+                    tracing::debug!(error = ?e, "capture: can't switch to BGRA yet");
+                    return Ok(());
+                }
+            };
+            self.stream_config.set_pixel_format(SckPixelFormat::BGRA);
+            self.stream_config.set_queue_depth(SCK_QUEUE_DEPTH);
+            self.nv12 = false;
+            self.nv12_bgra = Vec::new();
+            // Frames from the NV12 stream must not be re-sent as BGRA.
+            self.last_frame = None;
+            self.held_frame = false;
+            self.egfx_pending_frame = false;
+            self.flush_remaining = 0;
+            self.seeded = false;
+            self.stream.stop();
+            match DisplayStream::start(&display, &self.stream_config) {
+                Ok(stream) => {
+                    self.stream = stream;
+                    tracing::info!(
+                        "capture: the client declined H.264 and gets bitmaps, so capturing \
+                         BGRA instead of NV12 (full colour resolution)"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(error = ?e, "capture: restarting in BGRA failed; reopening");
+                    self.reopen_stream().await?;
+                }
+            }
+            Ok(())
+        }
+
+        /// Waits for the display of a capture SCK stopped to come back (a
+        /// display sleep removes it until wake), then captures it again.
+        async fn reopen_stream(&mut self) -> Result<()> {
+            let started = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !crate::permissions::screen_allowed() {
+                    return Err(anyhow!(ScreenRecordingDenied));
+                }
+                let content = match shareable_content_for_displays().await {
+                    Ok(content) => content,
+                    Err(e) => {
+                        let error = screen_recording_denied(anyhow!("reopening capture: {e:?}"));
+                        if error.is::<ScreenRecordingDenied>() {
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                };
+                let displays = content.displays();
+                let id = if self.follows_virtual_display {
+                    let online: Vec<_> = displays
+                        .iter()
+                        .map(|d| crate::virtual_display::online_display(d.display_id()))
+                        .collect();
+                    match crate::virtual_display::pick_display_id(
+                        self.display_id,
+                        0,
+                        &online,
+                        crate::virtual_display::DisplayIdentity::ours(),
+                        self.size_px,
+                    ) {
+                        Some(id) => id,
+                        None => continue,
+                    }
+                } else if displays.iter().any(|d| d.display_id() == self.display_id) {
+                    self.display_id
+                } else {
+                    // Mirror mode, and the mirrored display was unplugged: mirror
+                    // the one that is main now. The session keeps its size, so SCK
+                    // may scale, which misaligns its dirty rects.
+                    let ids: Vec<u32> = displays.iter().map(|d| d.display_id()).collect();
+                    let main_id = core_graphics::display::CGDisplay::main().id;
+                    let Some(index) = super::mirror_display_index(&ids, main_id) else {
+                        continue;
+                    };
+                    self.force_full_frame = true;
+                    ids[index]
+                };
+                let Some(display) = displays.iter().find(|d| d.display_id() == id) else {
+                    continue;
+                };
+                if id != self.display_id {
+                    // Input, audio, the HUD and the overlays follow it through `current_id`.
+                    crate::virtual_display::record_id_change(self.display_id, id);
+                    self.display_id = id;
+                }
+                match DisplayStream::start(display, &self.stream_config) {
+                    Ok(stream) => {
+                        self.stream = stream;
+                        // The screen changed while the capture was down.
+                        self.seeded = false;
+                        self.first_frame_logged = false;
+                        tracing::info!(
+                            display_id = self.display_id,
+                            after_ms = started.elapsed().as_millis() as u64,
+                            "SCK capture reopened"
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        let error = screen_recording_denied(anyhow!("reopening capture: {e:?}"));
+                        if error.is::<ScreenRecordingDenied>() {
+                            return Err(error);
+                        }
+                        tracing::debug!(?error, "reopening the SCK capture failed");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Set `SCStreamConfiguration.colorMatrix` to BT.709.
+    ///
+    /// Not `with_color_matrix`: the crate stores a temporary CFString built
+    /// from its `&str`, but the property doesn't retain its value (Apple
+    /// expects one of the CoreGraphics constants), so `SCStream` later copies
+    /// a freed string and the process traps in `CFStringCreateCopy`. Hand it
+    /// the real, never-freed constant instead.
+    fn set_color_matrix_709(config: &SCStreamConfiguration) {
+        /// Opaque `struct __CFString`, so the argument carries the
+        /// `^{__CFString=}` type encoding objc2 checks against the method.
+        #[repr(C)]
+        struct CFStringOpaque {
+            _private: [u8; 0],
+        }
+        // SAFETY: matches CoreFoundation's declaration of `CFStringRef`.
+        unsafe impl objc2::encode::RefEncode for CFStringOpaque {
+            const ENCODING_REF: objc2::encode::Encoding = objc2::encode::Encoding::Pointer(
+                &objc2::encode::Encoding::Struct("__CFString", &[]),
+            );
+        }
+        #[link(name = "CoreGraphics", kind = "framework")]
+        extern "C" {
+            static kCGDisplayStreamYCbCrMatrix_ITU_R_709_2: *const CFStringOpaque;
+        }
+        // SAFETY: `SCStreamConfiguration` is `#[repr(transparent)]` over the
+        // retained `SCStreamConfiguration *`, so this reads that pointer; it
+        // stays valid while `config` is borrowed. `setColorMatrix:` takes a
+        // CFStringRef, and the constant lives for the process.
+        unsafe {
+            let obj =
+                *(config as *const SCStreamConfiguration as *const *mut objc2::runtime::AnyObject);
+            let matrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+            let () = objc2::msg_send![obj, setColorMatrix: matrix];
+        }
+    }
+
+    /// The colour matrix must survive the configuration copy `SCStream` makes
+    /// (`-[SCStreamConfiguration copyWithZone:]`). The crate's own setter left
+    /// a dangling string there and the copy trapped, killing the server on
+    /// connect.
+    #[cfg(test)]
+    #[test]
+    fn color_matrix_survives_the_configuration_copy() {
+        let config = SCStreamConfiguration::new().with_pixel_format(SckPixelFormat::YCbCr_420f);
+        set_color_matrix_709(&config);
+        assert_eq!(config.color_matrix().as_deref(), Some("ITU_R_709_2"));
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let obj =
+                *(&config as *const SCStreamConfiguration as *const *mut objc2::runtime::AnyObject);
+            let copy: *mut objc2::runtime::AnyObject = objc2::msg_send![obj, copy];
+            assert!(!copy.is_null());
+            let () = objc2::msg_send![copy, release];
+        });
+    }
+
+    /// Hand one captured frame to the H.264 pipeline: the buffer itself in NV12
+    /// mode, its locked BGRA bytes otherwise. A flush re-submits the last
+    /// frame, so no tile changed (lossless text refinement, see
+    /// `crate::refine`). Same return contract as
+    /// [`crate::h264::Gfx::submit_bgra`].
+    fn submit_to_gfx(
+        gfx: &crate::h264::Gfx,
+        pixel_buffer: &CVPixelBuffer,
+        nv12: bool,
+        request_keyframe: bool,
+        flush: bool,
+    ) -> Result<bool> {
+        if nv12 {
+            return gfx.submit_nv12(pixel_buffer, request_keyframe, flush);
+        }
+        let guard = pixel_buffer
+            .lock(CVPixelBufferLockFlags::READ_ONLY)
+            .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
+        if flush {
+            if let (Ok(w), Ok(h)) = (u16::try_from(guard.width()), u16::try_from(guard.height())) {
+                let same = crate::refine::TileGrid::new(u32::from(w), u32::from(h));
+                return gfx.submit_bgra_tiles(
+                    guard.as_slice(),
+                    guard.bytes_per_row(),
+                    (w, h),
+                    Some(&same),
+                    request_keyframe,
+                    flush,
+                );
+            }
+        }
+        gfx.submit_bgra(
+            guard.as_slice(),
+            guard.bytes_per_row(),
+            request_keyframe,
+            flush,
+        )
+    }
+
+    /// Hand a captured BGRA frame to the H.264 pipeline with the tiles in
+    /// which it differs from `prev`, the frame given before (lossless text
+    /// refinement; see `crate::refine::diff_frames`). Both buffers are read in
+    /// place. Tiles set in `skip` are not compared. A `prev` of another size
+    /// or stride counts as all changed. Same return contract as
+    /// [`crate::h264::Gfx::submit_bgra`].
+    fn submit_changed_tiles(
+        gfx: &crate::h264::Gfx,
+        pixel_buffer: &CVPixelBuffer,
+        prev: Option<&CVPixelBuffer>,
+        skip: &crate::refine::TileGrid,
+        request_keyframe: bool,
+    ) -> Result<bool> {
+        let guard = pixel_buffer
+            .lock(CVPixelBufferLockFlags::READ_ONLY)
+            .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
+        let w = u16::try_from(guard.width()).context("pixel buffer width > u16")?;
+        let h = u16::try_from(guard.height()).context("pixel buffer height > u16")?;
+        let stride = guard.bytes_per_row();
+        let changed = {
+            let prev = prev
+                .and_then(|pb| pb.lock(CVPixelBufferLockFlags::READ_ONLY).ok())
+                .filter(|p| {
+                    p.width() == guard.width()
+                        && p.height() == guard.height()
+                        && p.bytes_per_row() == stride
+                });
+            crate::refine::diff_frames(
+                prev.as_ref().map(|p| p.as_slice()),
+                guard.as_slice(),
+                stride,
+                u32::from(w),
+                u32::from(h),
+                Some(skip),
+            )
+        };
+        gfx.submit_bgra_tiles(
+            guard.as_slice(),
+            stride,
+            (w, h),
+            Some(&changed),
+            request_keyframe,
+            false,
+        )
+    }
+
+    /// Convert a locked NV12 capture frame to tightly packed BGRA in `out`.
+    fn nv12_to_bgra(
+        guard: &screencapturekit::cv::CVPixelBufferLockGuard<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let y = guard
+            .plane_data(0)
+            .ok_or_else(|| anyhow!("NV12 frame has no luma plane"))?;
+        let cbcr = guard
+            .plane_data(1)
+            .ok_or_else(|| anyhow!("NV12 frame has no chroma plane"))?;
+        crate::videotoolbox::nv12_full_range_to_bgra(
+            y,
+            guard.bytes_per_row_of_plane(0),
+            cbcr,
+            guard.bytes_per_row_of_plane(1),
+            guard.width(),
+            guard.height(),
+            out,
+        )
+    }
+
+    /// Spike diagnostic, once per session: the luma range of the first NV12
+    /// frame. A desktop with true black and white reaches 0 and 255 when the
+    /// buffer really is full range; 16..235 would mean video range.
+    fn log_nv12_luma_range(pixel_buffer: &CVPixelBuffer) {
+        let Ok(guard) = pixel_buffer.lock(CVPixelBufferLockFlags::READ_ONLY) else {
+            return;
+        };
+        let Some(y) = guard.plane_data(0) else {
+            return;
+        };
+        let (min, max) = y
+            .iter()
+            .step_by(61)
+            .fold((u8::MAX, u8::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        tracing::info!(
+            pixel_format = format_args!("{:#010x}", pixel_buffer.pixel_format()),
+            luma_min = min,
+            luma_max = max,
+            "capture: first NV12 frame"
+        );
     }
 
     /// Build a `BitmapUpdate` for a sub-rectangle of the captured frame by
     /// copying the rect's pixels into a tightly-packed buffer.
-    fn rect_update(
+    pub(crate) fn rect_update(
         src: &[u8],
         src_stride: usize,
         x: u16,
@@ -1343,7 +3321,7 @@ mod macos {
 
     impl Drop for ScreenCaptureUpdates {
         fn drop(&mut self) {
-            let _ = self.stream.stop_capture();
+            let _ = self.stream.stream.stop_capture();
             // On a virtual-display session the cursor was last posted into the
             // virtual display's region of the global coordinate space, which is
             // off every physical panel. The virtual display outlives this
@@ -1371,9 +3349,9 @@ mod macos {
         }
     }
 
-    #[async_trait::async_trait]
-    impl RdpServerDisplayUpdates for ScreenCaptureUpdates {
-        async fn next_update(&mut self) -> Result<Option<DisplayUpdate>> {
+    impl ScreenCaptureUpdates {
+        /// The capture loop. Kept on anyhow; the trait impl below converts at the boundary.
+        async fn capture_next_update(&mut self) -> Result<Option<DisplayUpdate>> {
             loop {
                 // EXPERIMENTAL blank-recovery: if the H.264 blank detector armed
                 // a bare core reactivation (BlankAction::Reactivate), emit a
@@ -1392,9 +3370,6 @@ mod macos {
                     // virtual-display path cascades into a visible session
                     // re-cycle — see Gfx::force_keyframe.
                     if crate::RESYNC_VIDEO.swap(false, Ordering::Relaxed) {
-                        tracing::info!(
-                            "manual A/V resync (Ctrl+Alt+Shift+R): forcing an IDR keyframe"
-                        );
                         gfx.force_keyframe();
                     }
                     if let Some((w, h)) = gfx.take_reactivate_request() {
@@ -1469,6 +3444,18 @@ mod macos {
                     .is_none_or(|t| t.elapsed() >= CURSOR_POLL_INTERVAL);
                 if poll_due {
                     self.last_cursor_poll = Some(Instant::now());
+                    if let Some((cell, multiplier)) = self.live_pointer_scale.as_ref() {
+                        let scale = cell.load(Ordering::Relaxed);
+                        if scale != self.applied_pointer_scale {
+                            self.applied_pointer_scale = scale;
+                            self.cursor
+                                .set_scale(multiplier.clamp(0.1, 8.0) * f64::from(scale));
+                            tracing::info!(
+                                pointer_ui_scale = scale,
+                                "resending the pointer at a new scale"
+                            );
+                        }
+                    }
                     let mut cursor_updates = self.cursor.poll();
                     if !cursor_updates.is_empty() {
                         let first = cursor_updates.remove(0);
@@ -1478,6 +3465,9 @@ mod macos {
                         return Ok(Some(first));
                     }
                 }
+
+                self.promote_frame_to_egfx();
+                self.leave_nv12().await?;
 
                 if let Some(update) = self.pending.pop_front() {
                     return Ok(Some(update));
@@ -1515,7 +3505,7 @@ mod macos {
                 // normally.
                 if self.first_egfx_frame_sent {
                     if let Some(flag) = self.display_suppressed.as_ref() {
-                        if flag.load(Ordering::Relaxed) {
+                        if flag.load() {
                             let started = *self.suppressed_since.get_or_insert_with(Instant::now);
                             if started.elapsed() >= SUPPRESS_DEBOUNCE {
                                 self.was_suppressed = true;
@@ -1535,26 +3525,32 @@ mod macos {
                 // looping back to the top (where the flush burst re-submits the
                 // last frame, and a settled resize gets picked up promptly
                 // instead of stalling until the next real desktop change).
-                // (Neither pending — the common idle case — blocks normally.)
-                let sample = if self.flush_remaining > 0 || self.pending_resize.has_pending() {
+                // Neither pending — the common idle case — still wakes at the
+                // cursor-poll interval, so a pointer-shape change on a static
+                // screen (the resize arrows at a window edge, which change no
+                // pixels because the captured frame excludes the cursor) gets
+                // polled and sent instead of waiting for the next redraw.
+                // A frame held during the EGFX negotiation also waits at most
+                // one frame interval, so it goes out once EGFX is ready even
+                // when the screen is static.
+                let sample = if self.flush_remaining > 0
+                    || self.pending_resize.has_pending()
+                    || self.held_frame
+                {
                     match tokio::time::timeout(self.frame_interval, self.stream.next()).await {
-                        Ok(Some(sample)) => sample,
-                        Ok(None) => {
-                            if self.reopen_stream().await {
+                        Ok(sample) => sample,
+                        Err(_) => {
+                            if self.held_frame {
+                                self.send_held_frame();
                                 continue;
                             }
-                            return Ok(None);
-                        }
-                        Err(_) => {
                             if self.flush_remaining > 0 {
                                 self.flush_remaining -= 1;
                                 if let Some(gfx) = self.gfx.as_ref() {
-                                    if !self.last_frame.is_empty() {
-                                        if let Err(e) = gfx.submit_bgra(
-                                            &self.last_frame,
-                                            self.last_stride,
-                                            false,
-                                        ) {
+                                    if let Some(pb) = self.last_frame.as_ref() {
+                                        if let Err(e) =
+                                            submit_to_gfx(gfx, pb, self.nv12, false, true)
+                                        {
                                             tracing::warn!(error = ?e, "EGFX flush submit_bgra failed");
                                         }
                                     }
@@ -1563,17 +3559,38 @@ mod macos {
                             continue;
                         }
                     }
-                } else {
-                    match self.stream.next().await {
-                        Some(sample) => sample,
-                        None => {
-                            if self.reopen_stream().await {
-                                continue;
+                } else if let Some(at) = self.refine_due() {
+                    // Lossless text refinement waits for a quiet screen: it
+                    // runs only when none of the above is pending (they come
+                    // first). The wait still ends at the cursor-poll interval.
+                    let now = Instant::now();
+                    let wait = at.saturating_duration_since(now).min(CURSOR_POLL_INTERVAL);
+                    match tokio::time::timeout(wait, self.stream.next()).await {
+                        Ok(sample) => sample,
+                        Err(_) => {
+                            if Instant::now() >= at {
+                                self.refine_step();
                             }
-                            return Ok(None);
+                            continue;
                         }
                     }
+                } else {
+                    match tokio::time::timeout(CURSOR_POLL_INTERVAL, self.stream.next()).await {
+                        Ok(sample) => sample,
+                        Err(_) => continue,
+                    }
                 };
+                let Some((sample, lost)) = sample else {
+                    if self.stream.stopped_by_user() {
+                        tracing::warn!(
+                            "screen capture was stopped by the user; ending the session"
+                        );
+                        return Ok(None);
+                    }
+                    self.reopen_stream().await?;
+                    continue;
+                };
+                self.lost_damage.absorb(lost);
 
                 // Skip non-renderable frames (Idle, Blank, Suspended, Stopped).
                 if let Some(status) = sample.frame_status() {
@@ -1583,32 +3600,41 @@ mod macos {
                 }
 
                 let Some(pixel_buffer) = sample.image_buffer() else {
+                    // Its changes would be lost: send the next frame whole.
+                    self.lost_damage.add(None);
                     continue;
                 };
 
-                let guard = pixel_buffer
-                    .lock(CVPixelBufferLockFlags::READ_ONLY)
-                    .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
-
-                let pb_width = u16::try_from(guard.width()).context("pixel buffer width > u16")?;
+                // Dimensions come from the buffer itself, no lock: in NV12 mode
+                // the EGFX path never needs the pixels on the CPU at all.
+                let pb_width =
+                    u16::try_from(pixel_buffer.width()).context("pixel buffer width > u16")?;
                 let pb_height =
-                    u16::try_from(guard.height()).context("pixel buffer height > u16")?;
-                let stride_bytes = guard.bytes_per_row();
-                let src = guard.as_slice();
+                    u16::try_from(pixel_buffer.height()).context("pixel buffer height > u16")?;
 
+                // Only a fresh, non-idle video sample can complete the trial.
+                if pb_width > 0 && pb_height > 0 {
+                    if let Some(trial) = self.trial.take() {
+                        trial.first_picture();
+                    }
+                }
                 // Log the dimensions SCK actually delivers, once per session.
                 // `pb_width`/`pb_height` are the real captured buffer size — at
                 // backing (Retina) pixels with `--hidpi`, at logical points
                 // otherwise. Confirms `--hidpi` took effect and that SCK didn't
                 // silently downscale.
-                if !self.seeded {
+                if !self.first_frame_logged {
+                    self.first_frame_logged = true;
                     tracing::debug!(
                         pb_width,
                         pb_height,
-                        stride_bytes,
+                        pixel_format = format_args!("{:#010x}", pixel_buffer.pixel_format()),
                         force_full_frame = self.force_full_frame,
                         "capture: first frame delivered"
                     );
+                    if self.nv12 {
+                        log_nv12_luma_range(&pixel_buffer);
+                    }
                 }
 
                 // EGFX/H.264 path: submit the full frame to the encoder. Once
@@ -1695,9 +3721,42 @@ mod macos {
                     } else {
                         false
                     };
-                    match gfx.submit_bgra(src, stride_bytes, big_change || resume_keyframe) {
+                    // Lossless text refinement: compare against the kept last
+                    // frame when the changed tiles are wanted. `last_frame` is
+                    // then this frame, whatever the pipeline answers: the
+                    // refinement keeps the changes of a dropped frame, so the
+                    // next frame compares against this one.
+                    let skip = if self.nv12 {
+                        None
+                    } else {
+                        gfx.changed_tiles_wanted()
+                    };
+                    let submitted = match skip {
+                        Some(skip) => {
+                            let r = submit_changed_tiles(
+                                gfx,
+                                &pixel_buffer,
+                                self.last_frame.as_ref(),
+                                &skip,
+                                big_change || resume_keyframe,
+                            );
+                            self.last_frame = Some(pixel_buffer.clone());
+                            r
+                        }
+                        None => submit_to_gfx(
+                            gfx,
+                            &pixel_buffer,
+                            self.nv12,
+                            big_change || resume_keyframe,
+                            false,
+                        ),
+                    };
+                    match submitted {
                         Ok(true) => {
+                            self.held_frame = false;
                             self.seeded = true;
+                            // A whole frame went out: nothing lost is pending.
+                            self.lost_damage = LostDamage::Nothing;
                             // First-EGFX-frame milestone: arms the suppress
                             // gate (see `first_egfx_frame_sent` in the struct).
                             if !self.first_egfx_frame_sent {
@@ -1709,28 +3768,61 @@ mod macos {
                             // Stash this frame and arm the flush burst so that,
                             // once SCK goes idle after this change, we re-submit
                             // it enough times to drain mstsc's presentation
-                            // buffer. Reuse the buffer to avoid a per-frame
-                            // realloc; clear keeps the capacity.
-                            self.last_frame.clear();
-                            self.last_frame.extend_from_slice(src);
-                            self.last_stride = stride_bytes;
+                            // buffer. A retain, not a copy (see `last_frame`).
+                            self.last_frame = Some(pixel_buffer.clone());
                             self.flush_remaining = self.flush_frames;
                             continue;
                         }
-                        Ok(false) => {}
+                        // EGFX still negotiating on this connection: do not send
+                        // the frame as a legacy update (Windows 10 mstsc can stay
+                        // frozen on a legacy picture sent just before EGFX starts;
+                        // see `hold_legacy_for_egfx`). Keep it: on a static screen
+                        // no other frame may come (see `held_frame`).
+                        Ok(false) if gfx.hold_legacy(self.started_at) => {
+                            self.last_frame = Some(pixel_buffer.clone());
+                            self.held_frame = true;
+                            continue;
+                        }
+                        Ok(false) => {
+                            // Not ready yet: this frame goes out as legacy
+                            // bitmaps, but retain it to re-send over H.264
+                            // once the pipeline comes up (a retain, not a
+                            // copy — see `last_frame`).
+                            if gfx.pipeline_pending()
+                                && self.started_at.elapsed() < EGFX_PENDING_FRAME_WINDOW
+                            {
+                                self.last_frame = Some(pixel_buffer.clone());
+                                self.egfx_pending_frame = true;
+                            }
+                        }
                         Err(e) => tracing::warn!(error = ?e, "EGFX submit_bgra failed"),
                     }
                 }
+
+                // This frame goes out as legacy, so a held one is obsolete.
+                self.held_frame = false;
+
+                // Legacy bitmap path: needs the pixels as BGRA on the CPU.
+                let guard = pixel_buffer
+                    .lock(CVPixelBufferLockFlags::READ_ONLY)
+                    .map_err(|e| anyhow!("CVPixelBuffer::lock OSStatus {e}"))?;
+                let (src, stride_bytes): (&[u8], usize) = if self.nv12 {
+                    nv12_to_bgra(&guard, &mut self.nv12_bgra)?;
+                    (&self.nv12_bgra, usize::from(pb_width) * 4)
+                } else {
+                    (guard.as_slice(), guard.bytes_per_row())
+                };
 
                 // Decide the rect set to emit. On the first frame we always
                 // send the full frame so the client's bitmap cache is seeded.
                 // After that, SCK's dirty_rects tells us what changed; if the
                 // attachment is missing (older macOS, no key), fall back to
                 // the full frame.
+                let lost = std::mem::take(&mut self.lost_damage);
                 let dirty = if !self.seeded || self.force_full_frame {
                     None
                 } else {
-                    sample.dirty_rects()
+                    lost.merge(sample.dirty_rects())
                 };
 
                 let rects: Vec<(u16, u16, u16, u16)> = match dirty {
@@ -1771,6 +3863,13 @@ mod macos {
                 }
                 self.seeded = true;
             }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RdpServerDisplayUpdates for ScreenCaptureUpdates {
+        async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+            self.capture_next_update().await.map_err(display_error)
         }
     }
 }
@@ -1832,7 +3931,7 @@ mod stub {
 
     #[async_trait::async_trait]
     impl RdpServerDisplayUpdates for StubUpdates {
-        async fn next_update(&mut self) -> Result<Option<DisplayUpdate>> {
+        async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
             if let Some(u) = self.queue.pop_front() {
                 return Ok(Some(u));
             }
@@ -1849,6 +3948,96 @@ mod stub {
 mod tests {
     use super::*;
 
+    /// Without Screen Recording the capture error tells the client why; with
+    /// it, the error stays a plain reason.
+    #[test]
+    fn a_capture_error_without_screen_recording_carries_the_reason() {
+        use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+        use ironrdp_server::ServerErrorKind;
+        let denied = display_error(with_start_reason(
+            anyhow::anyhow!("SCStream::start_capture failed"),
+            false,
+        ));
+        assert!(matches!(
+            denied.kind(),
+            ServerErrorKind::ErrorInfo(ErrorInfo::ProtocolIndependentCode(
+                ProtocolIndependentCode::ServerInsufficientPrivileges
+            ))
+        ));
+        let source = core::error::Error::source(&denied).map(ToString::to_string);
+        assert!(source.is_some_and(|s| s.contains("SCStream::start_capture failed")));
+        let granted = display_error(with_start_reason(anyhow::anyhow!("other failure"), true));
+        assert!(
+            matches!(granted.kind(), ServerErrorKind::Reason(r) if r.contains("other failure"))
+        );
+    }
+
+    #[test]
+    fn localized_sck_denials_are_missing_permissions() {
+        for message in [
+            "The user declined TCCs for application, window, display capture",
+            "用户拒绝了应用程序、窗口、显示器捕捉的TCC",
+            "使用者已拒絕應用程式、視窗、顯示器擷取的 TCC",
+            "用戶拒絕了擷取視窗的TCC",
+            "ユーザがアプリケーション、ウインドウ、ディスプレイのキャプチャのTCCを拒否しました",
+            "Error Domain=com.apple.ScreenCaptureKit.SCStreamErrorDomain Code=-3801 \"…\"",
+        ] {
+            let err = anyhow::anyhow!("NoShareableContent(\"Content unavailable: {message}\")")
+                .context("AsyncSCShareableContent::get failed");
+            assert_eq!(
+                declined_tcc(&err),
+                Some(message.contains("Code=-3801")),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn unrelated_sck_errors_do_not_disable_capture_until_restart() {
+        for message in [
+            "SCStream::start_capture failed",
+            "TCC service unavailable",
+            "用户拒绝了网络连接",
+            "使用者拒絕分享檔案",
+            "ユーザが接続を拒否しました",
+            "Error Domain=OtherDomain Code=-3801",
+            "Error Domain=OtherSCStreamErrorDomain Code=-3801",
+            "Error Domain=SCStreamErrorDomain Code=-3802",
+            "Error Domain=SCStreamErrorDomain Code=-38010",
+        ] {
+            let err = anyhow::anyhow!("{message}").context(
+                "AsyncSCShareableContent::get failed (likely Screen Recording permission denied)",
+            );
+            assert!(declined_tcc(&err).is_none(), "{message}");
+        }
+        let err = anyhow::anyhow!("TCC service unavailable").context("用户拒绝了网络连接");
+        assert!(declined_tcc(&err).is_none());
+    }
+
+    #[test]
+    fn sck_retry_backs_off_and_gives_up_within_seconds() {
+        let delays: Vec<_> = (0..).map_while(sck_retry_delay).collect();
+        assert!(delays.len() >= 3);
+        assert!(delays.windows(2).all(|w| w[0] <= w[1]));
+        let total: Duration = delays.iter().sum();
+        assert!(total >= Duration::from_secs(2) && total <= Duration::from_secs(5));
+        assert_eq!(sck_retry_delay(delays.len() as u32), None);
+    }
+
+    /// #205: mirror the main display even when SCK lists another first.
+    #[test]
+    fn mirror_display_prefers_the_main_display() {
+        // Main display listed second: pick it, not the first.
+        assert_eq!(mirror_display_index(&[3, 1, 7], 1), Some(1));
+        // Main listed first, or the only display: unchanged from before.
+        assert_eq!(mirror_display_index(&[1, 3], 1), Some(0));
+        assert_eq!(mirror_display_index(&[1], 1), Some(0));
+        // Main not in SCK's list at all: fall back to the first, as before.
+        assert_eq!(mirror_display_index(&[3, 7], 1), Some(0));
+        // No displays: nothing to mirror.
+        assert_eq!(mirror_display_index(&[], 1), None);
+    }
+
     #[test]
     fn shared_desktop_size_roundtrips() {
         let size = SharedDesktopSize::new(1512, 982);
@@ -1859,6 +4048,40 @@ mod tests {
         let clone = size.clone();
         clone.set(u16::MAX, 1);
         assert_eq!(size.get(), (u16::MAX, 1));
+    }
+
+    #[test]
+    fn a_reactivation_hold_keeps_the_session_counted() {
+        let t = SessionTracker::default();
+        t.enter();
+        // The stream hands the server a Resize, then is dropped, and the
+        // reactivation builds a new one: the count never reaches zero.
+        t.hold_for_reactivation(Duration::from_secs(3600));
+        assert_eq!(t.count.load(Ordering::SeqCst), 2);
+        t.leave();
+        assert_eq!(t.count.load(Ordering::SeqCst), 1);
+        t.enter();
+        assert_eq!(t.count.load(Ordering::SeqCst), 1);
+        // The hold is used up: a real disconnect reaches zero.
+        t.leave();
+        assert_eq!(t.count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_reactivation_hold_nobody_takes_over_is_released() {
+        let t = SessionTracker::default();
+        t.enter();
+        t.hold_for_reactivation(Duration::from_millis(20));
+        t.leave();
+        assert_eq!(t.count.load(Ordering::SeqCst), 1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while t.count.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(t.count.load(Ordering::SeqCst), 0);
+        // Released, so a later connection counts normally.
+        t.enter();
+        assert_eq!(t.count.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -1890,6 +4113,261 @@ mod tests {
         pr.request(1024, 768);
         pr.request(1920, 1080);
         assert_eq!(pr.take_settled(Duration::ZERO), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn pending_resize_clear_drops_an_outstanding_request() {
+        let pr = PendingResize::new();
+        assert_eq!(pr.clear(), None);
+        pr.request(1920, 1080);
+        assert_eq!(pr.clear(), Some((1920, 1080)));
+        assert!(!pr.has_pending());
+        assert_eq!(pr.take_settled(Duration::ZERO), None);
+    }
+
+    fn two_monitor_layout(secondary_width: i32) -> crate::monitor_layout::Layout {
+        let m = |left: i32, width: i32, height: i32, primary: bool| Monitor {
+            left,
+            top: 0,
+            right: left + width - 1,
+            bottom: height - 1,
+            flags: if primary {
+                MonitorFlags::PRIMARY
+            } else {
+                MonitorFlags::empty()
+            },
+        };
+        crate::monitor_layout::Layout::from_mid_session(
+            &[m(0, 1920, 1080, true), m(1920, secondary_width, 720, false)],
+            (8192, 8192),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn pending_resize_hands_over_its_layout_only_once_consumed() {
+        let pr = PendingResize::new();
+        let layout = two_monitor_layout(1280);
+        pr.request_with_layout(3200, 1080, Some(layout.clone()));
+        // Not settled: the reactivation hasn't happened, nothing to apply.
+        assert_eq!(pr.take_settled(Duration::from_secs(3600)), None);
+        assert_eq!(pr.take_layout(), None);
+        assert_eq!(pr.take_settled(Duration::ZERO), Some((3200, 1080)));
+        // The reactivation reads it before `updates()` takes it.
+        assert_eq!(pr.peek_layout(), Some(Some(layout.clone())));
+        assert_eq!(pr.take_layout(), Some(Some(layout)));
+        assert_eq!(pr.take_layout(), None);
+    }
+
+    #[test]
+    fn pending_resize_a_later_single_monitor_request_supersedes_a_layout() {
+        // A multi-monitor layout, then the client drops to one monitor before
+        // the debounce: the session must become single-monitor, not apply the
+        // earlier layout with the later size.
+        let pr = PendingResize::new();
+        pr.request_with_layout(3200, 1080, Some(two_monitor_layout(1280)));
+        pr.request_with_layout(1920, 1080, None);
+        assert_eq!(pr.take_settled(Duration::ZERO), Some((1920, 1080)));
+        assert_eq!(pr.take_layout(), Some(None));
+    }
+
+    #[test]
+    fn pending_resize_clear_drops_a_queued_or_ready_layout() {
+        let pr = PendingResize::new();
+        pr.request_with_layout(3200, 1080, Some(two_monitor_layout(1280)));
+        pr.clear();
+        assert_eq!(pr.take_settled(Duration::ZERO), None);
+        assert_eq!(pr.take_layout(), None);
+        // Consumed but not yet applied when a new connection arrives.
+        pr.request_with_layout(3366, 1080, Some(two_monitor_layout(1446)));
+        assert!(pr.take_settled(Duration::ZERO).is_some());
+        pr.clear();
+        assert_eq!(pr.take_layout(), None);
+    }
+
+    /// A `CaptureDisplay` on the auto-size path with no virtual display, H.264
+    /// pipeline or blanking guard: enough to drive `request_initial_size`.
+    fn test_display(width: u16, height: u16) -> CaptureDisplay {
+        CaptureDisplay {
+            desktop_size: SharedDesktopSize::new(width, height),
+            auto_size: true,
+            stretch: false,
+            fps: 60,
+            display_id: None,
+            screen_size_pts: (f64::from(width), f64::from(height)),
+            warp_cursor_home: false,
+            cursor_scale: 1.0,
+            session_tracker: None,
+            headless: false,
+            #[cfg(target_os = "macos")]
+            gfx: None,
+            keyframe_on_change: KeyframeOnChange {
+                enabled: false,
+                change_pct: 0,
+                click_pct: 0,
+                click_window: Duration::ZERO,
+            },
+            click_signal: None,
+            flush_frames: 0,
+            capture_nv12: false,
+            display_suppressed: None,
+            pending_resize: PendingResize::new(),
+            max_client_size: None,
+            suppress_next_adopt: Arc::new(AtomicBool::new(false)),
+            virtual_display: None,
+            vd_hidpi: crate::virtual_display::HidpiPolicy::Off,
+            session_layout: Arc::default(),
+            last_size_path: None,
+            main_display_while_connected: false,
+            extra_displays: None,
+            active_monitors: Arc::default(),
+            pointer_ui_scale: Arc::new(AtomicU32::new(1)),
+            captured_primary: None,
+            shielded_primary: None,
+            deferred_setup: None,
+        }
+    }
+
+    /// A fake display stream: one `DefaultPointer`, then nothing.
+    struct OneUpdate(bool);
+
+    #[async_trait::async_trait]
+    impl RdpServerDisplayUpdates for OneUpdate {
+        async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
+            if std::mem::replace(&mut self.0, false) {
+                Ok(Some(DisplayUpdate::DefaultPointer))
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
+    fn deferred(
+        task: tokio::task::JoinHandle<anyhow::Result<Box<dyn RdpServerDisplayUpdates + Send>>>,
+    ) -> DeferredUpdates {
+        DeferredUpdates {
+            task: Some(task),
+            inner: None,
+            disconnect: Arc::default(),
+        }
+    }
+
+    /// Fast connect: once the setup task finishes, its stream's updates come
+    /// through, and a poll the server's `select!` drops while the setup is
+    /// still running loses nothing.
+    #[tokio::test]
+    async fn deferred_updates_wait_for_the_setup_and_survive_a_dropped_poll() {
+        let (go, wait) = tokio::sync::oneshot::channel::<()>();
+        let mut updates = deferred(tokio::spawn(async move {
+            wait.await.ok();
+            Ok(Box::new(OneUpdate(true)) as Box<dyn RdpServerDisplayUpdates + Send>)
+        }));
+        // The setup is still running: a poll times out and is dropped.
+        let early = tokio::time::timeout(Duration::from_millis(50), updates.next_update()).await;
+        assert!(early.is_err(), "no update before the setup is done");
+        go.send(()).unwrap();
+        let update = tokio::time::timeout(Duration::from_secs(5), updates.next_update())
+            .await
+            .expect("the setup's update arrives")
+            .expect("no error");
+        assert!(matches!(update, Some(DisplayUpdate::DefaultPointer)));
+    }
+
+    /// Audio bound while the setup ran is bound again; audio that was
+    /// already running before it (a reactivation) is left alone.
+    #[test]
+    fn audio_bound_during_the_setup_is_rebound() {
+        assert!(audio_bound_during(3, 4), "bound during the setup");
+        assert!(!audio_bound_during(4, 4), "bound before it: left alone");
+    }
+
+    /// A setup that fails for any reason but Screen Recording ends the
+    /// connection (`None`), as the inline path's error did; so does a denied
+    /// grant when no disconnect handle is set.
+    #[tokio::test]
+    async fn a_failed_deferred_setup_ends_the_connection() {
+        for error in [
+            anyhow::anyhow!("capture start failed"),
+            anyhow::anyhow!("declined TCC").context(ScreenRecordingDenied),
+        ] {
+            let mut updates = deferred(tokio::spawn(async move { Err(error) }));
+            let update = tokio::time::timeout(Duration::from_secs(5), updates.next_update())
+                .await
+                .expect("answers at once")
+                .expect("no error");
+            assert!(update.is_none(), "the connection ends");
+        }
+    }
+
+    #[tokio::test]
+    async fn new_connection_drops_a_resize_left_by_the_previous_one() {
+        // Seen live 2026-11-22: the previous client resized to 1920x1080 and
+        // disconnected before the debounce settled; the next client asked for
+        // 3456x2168, got it, and was then re-moded to the leftover 1920x1080.
+        let mut display = test_display(3440, 1440);
+        display.pending_resize.request(1920, 1080);
+
+        let size = display
+            .request_initial_size(DesktopSize {
+                width: 3456,
+                height: 2168,
+            })
+            .await;
+
+        assert_eq!((size.width, size.height), (3456, 2168));
+        assert!(!display.pending_resize.has_pending());
+        assert_eq!(display.pending_resize.take_settled(Duration::ZERO), None);
+        assert_eq!(display.desktop_size.get(), (3456, 2168));
+    }
+
+    #[tokio::test]
+    async fn a_flag_armed_before_a_disconnect_does_not_reach_the_next_connection() {
+        // The capture loop armed `suppress_next_adopt` for a resize
+        // reactivation, and the client disconnected before Confirm Active.
+        // The connection hook clears it, so the next client still gets the
+        // leftover resize dropped and its own size adopted.
+        use ironrdp_server::ConnectionHandler as _;
+        let mut display = test_display(3440, 1440);
+        display.suppress_next_adopt.store(true, Ordering::Relaxed);
+        display.pending_resize.request(1920, 1080);
+
+        crate::conn_hooks::AdoptResetHook(display.suppress_next_adopt.clone()).on_connection_info(
+            &ironrdp_server::ConnectionInfo::new(
+                0x0409,
+                ironrdp_pdu::gcc::KeyboardType::IBM_ENHANCED,
+                String::new(),
+            ),
+        );
+        let size = display
+            .request_initial_size(DesktopSize {
+                width: 3456,
+                height: 2168,
+            })
+            .await;
+
+        assert_eq!((size.width, size.height), (3456, 2168));
+        assert_eq!(display.pending_resize.take_settled(Duration::ZERO), None);
+    }
+
+    #[tokio::test]
+    async fn a_reactivation_we_triggered_keeps_the_pending_resize() {
+        // Our own reactivations (blank recovery, an applied live resize) must
+        // not eat a resize the live client queued meanwhile.
+        let mut display = test_display(3440, 1440);
+        display.suppress_next_adopt.store(true, Ordering::Relaxed);
+        display.pending_resize.request(1920, 1080);
+
+        display
+            .request_initial_size(DesktopSize {
+                width: 3456,
+                height: 2168,
+            })
+            .await;
+
+        assert_eq!(
+            display.pending_resize.take_settled(Duration::ZERO),
+            Some((1920, 1080))
+        );
     }
 
     #[test]
@@ -2011,6 +4489,42 @@ mod tests {
     }
 
     #[test]
+    fn a_multi_monitor_session_is_one_x() {
+        assert_eq!(session_ui_scale(false, 2), 2);
+        assert_eq!(session_ui_scale(false, 1), 1);
+        assert_eq!(session_ui_scale(true, 2), 1);
+        assert_eq!(session_ui_scale(true, 1), 1);
+    }
+
+    #[test]
+    fn cap_client_size_applies_the_operator_maximum() {
+        let size = |width, height| DesktopSize { width, height };
+        let max = Some(size(1920, 1080));
+        // Issue #211: a client echoing 3840x2160 under a 1920x1080 cap.
+        assert_eq!(cap_client_size(size(3840, 2160), max), size(1920, 1080));
+        // Per dimension: a smaller side is kept.
+        assert_eq!(cap_client_size(size(1280, 2160), max), size(1280, 1080));
+        assert_eq!(cap_client_size(size(1280, 720), max), size(1280, 720));
+        // No cap: unchanged.
+        assert_eq!(cap_client_size(size(3840, 2160), None), size(3840, 2160));
+        // Served at the cap already, the oversized echo is not adopted.
+        assert_eq!(
+            adopt_client_size(true, (1920, 1080), cap_client_size(size(3840, 2160), max)),
+            None
+        );
+    }
+
+    #[test]
+    fn sck_frame_cap_only_for_a_faster_or_unknown_display() {
+        assert!(!sck_needs_frame_cap(60, 60.0));
+        assert!(!sck_needs_frame_cap(60, 59.94));
+        assert!(!sck_needs_frame_cap(120, 60.0));
+        assert!(sck_needs_frame_cap(60, 120.0));
+        assert!(sck_needs_frame_cap(15, 60.0));
+        assert!(sck_needs_frame_cap(60, 0.0));
+    }
+
+    #[test]
     fn capture_scaling_mode_native_or_backing_is_one_to_one() {
         let native = (1512, 982);
         let backing = (3024, 1964); // Retina backing pixels
@@ -2047,6 +4561,46 @@ mod tests {
             capture_scaling_mode(native, backing, (1920, 1080), false, false),
             (true, false)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn display_shareable_content_query_skips_offscreen_and_desktop_windows() {
+        use screencapturekit::async_api::AsyncSCShareableContent;
+
+        let opts = display_shareable_content_options();
+        assert_eq!(
+            opts,
+            AsyncSCShareableContent::create()
+                .with_exclude_desktop_windows(true)
+                .with_on_screen_windows_only(true),
+        );
+        assert_ne!(opts, AsyncSCShareableContent::create());
+    }
+
+    #[test]
+    fn display_only_sck_callers_do_not_use_unfiltered_get() {
+        // Every call in capture.rs and audio.rs only inspects `.displays()` and
+        // must go through `shareable_content_for_displays()` instead of the
+        // unfiltered `AsyncSCShareableContent::get()`.
+        for (name, src) in [
+            ("src/capture.rs", include_str!("capture.rs")),
+            ("src/audio.rs", include_str!("audio.rs")),
+        ] {
+            // capture.rs has a lost_damage_tests module between production callers.
+            let (prod, _) = src
+                .split_once("\n#[cfg(test)]\nmod tests {")
+                .expect("expected the main tests module");
+            for (idx, line) in prod.lines().enumerate() {
+                let code = line.split("//").next().unwrap_or("");
+                assert!(
+                    !code.contains("AsyncSCShareableContent::get("),
+                    "{name}:{} calls unfiltered AsyncSCShareableContent::get(); \
+                     use capture::shareable_content_for_displays() instead",
+                    idx + 1,
+                );
+            }
+        }
     }
 
     // The programmable stub only exists on non-macOS builds (the Linux CI

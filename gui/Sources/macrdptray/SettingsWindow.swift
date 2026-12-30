@@ -18,7 +18,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             contentRect: NSRect(x: 0, y: 0, width: 600, height: 580),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered, defer: false)
-        window.title = "macrdp Settings"
+        window.title = L("macrdp Settings")
         window.contentViewController = NSHostingController(rootView: SettingsView(model: model))
         window.isReleasedWhenClosed = false
         window.center()
@@ -30,6 +30,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     required init?(coder: NSCoder) { fatalError("not supported") }
 
     func show() {
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
         window?.makeKeyAndOrderFront(nil)
@@ -38,16 +39,20 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard model.isDirty else { return true }
         let a = NSAlert()
-        a.messageText = "Discard unsaved changes?"
-        a.informativeText = "Some settings haven't been applied yet. Close and discard them?"
-        a.addButton(withTitle: "Discard")
-        a.addButton(withTitle: "Cancel")
+        a.messageText = L("Discard unsaved changes?")
+        a.informativeText = L("Some settings haven't been applied yet. Close and discard them?")
+        a.addButton(withTitle: L("Discard"))
+        a.addButton(withTitle: L("Cancel"))
         return a.runModal() == .alertFirstButtonReturn
     }
 
     func windowWillClose(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        if model.controller.setupWindowController == nil && model.controller.aboutWindowController == nil {
+            NSApp.setActivationPolicy(.accessory)
+        }
+        let app = model.controller
         onClose()
+        if !app.showsPermissions { app.setupModel.dismissed() }
     }
 }
 
@@ -65,7 +70,7 @@ extension AppController {
     }
 
     /// Open the Settings window (if needed) and navigate it to a section — the
-    /// action behind the main-menu "Section" items.
+    /// action behind the main-menu L("Section") items.
     @objc func selectSection(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String,
               let s = SettingsSection(rawValue: raw) else { return }
@@ -82,30 +87,32 @@ extension AppController {
         let appItem = NSMenuItem()
         main.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About macrdp", action: #selector(showAbout), keyEquivalent: "")
+        appMenu.addItem(withTitle: L("About macrdp"), action: #selector(showAbout), keyEquivalent: "")
+        appMenu.addItem(withTitle: SetupText.guide, action: #selector(showSetupGuide), keyEquivalent: "").target = self
+        appMenu.addItem(languageMenuItem())
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Hide macrdp", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: L("Hide macrdp"), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit macrdp Controller", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: L("Quit macrdp Controller"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
         let editItem = NSMenuItem()
         main.addItem(editItem)
-        let editMenu = NSMenu(title: "Edit")
-        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
-        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        let editMenu = NSMenu(title: L("Edit"))
+        editMenu.addItem(withTitle: L("Undo"), action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: L("Redo"), action: Selector(("redo:")), keyEquivalent: "Z")
         editMenu.addItem(.separator())
-        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenu.addItem(withTitle: L("Cut"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: L("Copy"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: L("Paste"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: L("Select All"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
 
         // Section menu — the same categories as the sidebar, navigable from the
-        // menu bar (⌘1…⌘8). Each item drives SettingsModel.section.
+        // menu bar (⌘1…⌘5). Each item drives SettingsModel.section.
         let sectionItem = NSMenuItem()
         main.addItem(sectionItem)
-        let sectionMenu = NSMenu(title: "Section")
+        let sectionMenu = NSMenu(title: L("Section"))
         for (i, s) in SettingsSection.allCases.enumerated() {
             let mi = NSMenuItem(
                 title: s.title, action: #selector(selectSection(_:)),
@@ -118,9 +125,9 @@ extension AppController {
 
         let windowItem = NSMenuItem()
         main.addItem(windowItem)
-        let windowMenu = NSMenu(title: "Window")
-        windowMenu.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        windowMenu.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        let windowMenu = NSMenu(title: L("Window"))
+        windowMenu.addItem(withTitle: L("Close"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenu.addItem(withTitle: L("Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windowItem.submenu = windowMenu
 
         NSApp.mainMenu = main
@@ -129,35 +136,27 @@ extension AppController {
 
 // MARK: - Sections
 
-/// The settings categories — shown all-at-once in the sidebar AND as a "Section"
+/// The settings categories — shown all-at-once in the sidebar AND as a L("Section")
 /// menu in the main menu bar (each drives `SettingsModel.section`).
 enum SettingsSection: String, CaseIterable, Identifiable {
-    case status, connection, video, audio, display, input, redirection, advanced, permissions
+    case status, connection, display, media, advanced
     var id: String { rawValue }
     var title: String {
         switch self {
-        case .status: return "Status"
-        case .connection: return "Connection"
-        case .video: return "Video"
-        case .audio: return "Audio"
-        case .display: return "Display"
-        case .input: return "Input"
-        case .redirection: return "Redirection"
-        case .advanced: return "Advanced"
-        case .permissions: return "Permissions"
+        case .status: return L("Status")
+        case .connection: return L("Connection")
+        case .display: return L("Display")
+        case .media: return L("Media")
+        case .advanced: return L("Advanced")
         }
     }
     var icon: String {
         switch self {
         case .status: return "gauge.medium"
         case .connection: return "network"
-        case .video: return "video"
-        case .audio: return "speaker.wave.2"
         case .display: return "display"
-        case .input: return "keyboard"
-        case .redirection: return "arrow.left.arrow.right"
+        case .media: return "play.rectangle"
         case .advanced: return "gearshape.2"
-        case .permissions: return "lock.shield"
         }
     }
 }
@@ -165,18 +164,28 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 // MARK: - Root view
 
 struct SettingsView: View {
+    @ObservedObject var language = AppLanguage.shared
     @ObservedObject var model: SettingsModel
+    /// Window content height; `--render-screenshots` raises it so a long
+    /// section is drawn in full.
+    var height: CGFloat = 560
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 // All categories visible at once (System-Settings-style sidebar).
-                List(SettingsSection.allCases, selection: Binding(
-                    get: { model.section },
-                    set: { if let s = $0 { model.section = s } })) { section in
-                    Label(section.title, systemImage: section.icon).tag(section)
+                VStack(spacing: 0) {
+                    List(SettingsSection.allCases, selection: Binding(
+                        get: { model.section },
+                        set: { if let s = $0 { model.section = s } })) { section in
+                        Label(section.title, systemImage: section.icon).tag(section)
+                    }
+                    .listStyle(.sidebar)
+                    Divider()
+                    LanguagePicker()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16).padding(.vertical, 12)
                 }
-                .listStyle(.sidebar)
                 .frame(width: 176)
 
                 Divider()
@@ -189,42 +198,55 @@ struct SettingsView: View {
             HStack {
                 status
                 Spacer()
-                Button("Revert") { model.revert() }
+                Button(L("Revert")) { model.revert() }
                     .disabled(!model.isDirty)
-                Button("Apply") { model.apply() }
+                Button(L("Apply")) { model.apply() }
                     .keyboardShortcut("s", modifiers: .command)
                     .disabled(!model.isDirty)
             }
             .padding(12)
         }
-        .frame(width: 660, height: 560)
+        .frame(width: 660, height: height)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .environment(\.locale, Locale(identifier: language.effective.rawValue))
+        // Re-evaluate localized child views while keeping the same draft and section.
+        .id(language.choice)
     }
 
     @ViewBuilder private var detail: some View {
         switch model.section {
         case .status: StatusView(model: model)
         case .connection: ConnectionTab(model: model)
-        case .video: VideoTab(model: model)
-        case .audio: AudioTab(model: model)
         case .display: DisplayTab(model: model)
-        case .input: InputTab(model: model)
-        case .redirection: RedirectionTab(model: model)
-        case .advanced: AdvancedTab(model: model)
-        case .permissions: PermissionsTab(model: model)
+        case .media:
+            // Video, audio and every redirection, in one scrolling form.
+            Form {
+                VideoTab(model: model)
+                AudioTab(model: model)
+                RedirectionTab(model: model)
+            }
+            .formStyle(.grouped)
+        case .advanced:
+            Form {
+                InputTab(model: model)
+                AdvancedTab(model: model)
+                PermissionsTab(model: model)
+            }
+            .formStyle(.grouped)
         }
     }
 
     @ViewBuilder private var status: some View {
         if model.isDirty {
-            Label("Unsaved changes — Apply to restart the server with them",
+            Label(L("Unsaved changes — Apply to restart the server with them"),
                   systemImage: "pencil.circle")
                 .font(.callout).foregroundColor(.secondary)
         } else if model.lastAppliedAt != nil {
-            Label(model.serverRunning ? "Applied — server restarted" : "Applied (server not running)",
+            Label(model.serverRunning ? L("Applied — server restarted") : L("Applied (server not running)"),
                   systemImage: "checkmark.circle.fill")
                 .font(.callout).foregroundColor(.secondary)
         } else {
-            Text(model.serverRunning ? "Server running" : "Server stopped")
+            Text(model.serverRunning ? L("Server running") : L("Server stopped"))
                 .font(.callout).foregroundColor(.secondary)
         }
     }
@@ -236,47 +258,59 @@ private struct ConnectionTab: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
         Form {
-            Section("Network") {
-                Toggle("Allow connections from the network", isOn: Binding(
+            Section(L("Network")) {
+                Toggle(L("Allow connections from the network"), isOn: Binding(
                     get: { model.allowNetwork },
                     set: { on in
                         if on {
                             let a = NSAlert()
-                            a.messageText = "Allow connections from the network?"
-                            a.informativeText = "macrdp will listen on all interfaces (0.0.0.0), so other "
-                                + "devices on your network can connect. Access still requires TLS and your "
-                                + "macOS account password — enable only on a network you trust."
-                            a.addButton(withTitle: "Allow")
-                            a.addButton(withTitle: "Cancel")
+                            a.messageText = L("Allow connections from the network?")
+                            a.informativeText = L("macrdp will listen on all interfaces (0.0.0.0), so other devices on your network can connect. Access still requires TLS and your macOS account password — enable only on a network you trust.")
+                            a.addButton(withTitle: L("Allow"))
+                            a.addButton(withTitle: L("Cancel"))
                             NSApp.activate(ignoringOtherApps: true)
                             guard a.runModal() == .alertFirstButtonReturn else { return }
                         }
                         model.setAllowNetwork(on)
                     }))
                 HStack {
-                    Text("Listening on")
+                    Text(L("Listening on"))
                     Spacer()
                     Text(model.bindDisplay).foregroundColor(.secondary)
                 }
-                Text("Off = loopback only (127.0.0.1), reachable from this Mac only.")
+                Text(L("Off = loopback only (127.0.0.1), reachable from this Mac only."))
                     .font(.caption).foregroundColor(.secondary)
-                Toggle("Reachable over a tailnet (Tailscale / Headscale)", isOn: model.boolBinding("TAILNET"))
-                Text("Joins your tailnet as its own device so clients reach this Mac through NAT on "
-                    + "port 3389, with no VPN app. Sign in from the menu bar after restarting.")
+                Toggle(L("Report connection quality to the client"),
+                       isOn: model.boolBinding("NETWORK_AUTODETECT", default: true))
+                Text(L("Measures round-trip time and bandwidth (a short burst at login, then small probes) and reports them to clients that show connection quality, such as mstsc and Windows App. Without it they can warn “Your network might be slow” on a fast network."))
+                    .font(.caption).foregroundColor(.secondary)
+                Toggle(L("Reachable over a tailnet (Tailscale / Headscale)"), isOn: model.boolBinding("TAILNET"))
+                Text(L("Joins your tailnet as its own device so clients reach this Mac through NAT on port 3389, with no VPN app. Sign in from the menu bar after restarting."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Account") {
-                Button(model.controller.hasKeychainPassword()
-                    ? "Change Account Password…" : "Set Account Password…") {
-                    model.controller.setPassword()
+            Section(L("Account")) {
+                switch configPasswordSource(model.draft, user: NSUserName()) {
+                case .keychain:
+                    Button(model.controller.hasKeychainPassword()
+                        ? L("Change Account Password…") : L("Set Account Password…")) {
+                        model.controller.setPassword()
+                    }
+                    Text(L("Your password is stored in the login Keychain. RDP clients sign in with your Mac account."))
+                        .font(.caption).foregroundColor(.secondary)
+                case .file(let path):
+                    Text(L("The server reads the password from %@ (PASSWORD_FILE). RDP clients sign in with your Mac account.", path))
+                        .font(.caption).foregroundColor(.secondary)
+                case .conflict:
+                    Text(L("PASSWORD_FILE and USE_KEYCHAIN=1 are both set, so the server won't start. Set USE_KEYCHAIN=0 in config.env to use the file."))
+                        .font(.caption).foregroundColor(.secondary)
+                case .other:
+                    Text(L("The server doesn't read the password from the Keychain (USE_KEYCHAIN=0)."))
+                        .font(.caption).foregroundColor(.secondary)
                 }
-                Text("Stored in your login Keychain; RDP clients authenticate against your Mac account.")
-                    .font(.caption).foregroundColor(.secondary)
             }
-            Section("Quick setup") {
-                Button("Set Up Remote Desktop preset") { model.applyRemoteDesktopPreset() }
-                Text("Stages a headless virtual display + detach the physical panel + H.264 + the "
-                    + "app-switcher HUD. Review the Display/Video tabs, then Apply.")
+            Section(L("Quick setup")) {
+                Button(L("Set Up Remote Desktop preset")) { model.applyRemoteDesktopPreset() }
+                Text(L("Enable a headless virtual display, detach the physical screen and turn on H.264 and the app switcher. Review Display and Media, then click Apply."))
                     .font(.caption).foregroundColor(.secondary)
             }
         }
@@ -287,50 +321,51 @@ private struct ConnectionTab: View {
 private struct VideoTab: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
-        Form {
+        // Sections only: the Media or Advanced pane supplies the Form.
+        Group {
             Section {
-                Toggle("H.264 video (EGFX / AVC420)", isOn: model.boolBinding("ENABLE_H264"))
-                Text("Streams the screen as H.264 — far less bandwidth than legacy bitmaps. "
-                    + "Recommended. Clients without an H.264 decoder fall back automatically.")
+                Toggle(L("H.264 video (EGFX / AVC420)"), isOn: model.boolBinding("ENABLE_H264", default: true))
+                Text(L("Streams the screen as H.264 — far less bandwidth than legacy bitmaps. Recommended. Clients without an H.264 decoder fall back automatically."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Bitrate") {
+            Section(L("Bitrate")) {
                 Stepper(value: Binding(
                     get: { Int(model.bitrateMbps) ?? 6 },
                     set: { model.setBitrate(String($0)) }), in: 1...50) {
-                    Text("Ceiling: \(model.bitrateMbps) Mbps")
+                    Text(L("Ceiling %@ Mbps", model.bitrateMbps))
                 }
-                .disabled(!model.bool("ENABLE_H264"))
-                Toggle("Adaptive bitrate (lower under congestion)", isOn: model.boolBinding("ADAPTIVE_BITRATE"))
-                    .disabled(!model.bool("ENABLE_H264"))
-                Text("The ceiling is the maximum. With Adaptive on, the server drops below it "
-                    + "under congestion (thin/lossy link) and climbs back when it clears; on a "
-                    + "clean link it stays at the ceiling. H.264 only.")
+                .disabled(!model.bool("ENABLE_H264", default: true))
+                Toggle(L("Adaptive bitrate (lower under congestion)"), isOn: model.boolBinding("ADAPTIVE_BITRATE"))
+                    .disabled(!model.bool("ENABLE_H264", default: true))
+                Text(L("The ceiling is the maximum. With Adaptive on, the server drops below it under congestion (thin/lossy link) and climbs back when it clears; on a clean link it stays at the ceiling. H.264 only."))
                     .font(.caption).foregroundColor(.secondary)
             }
             Section {
-                Toggle("HiDPI capture (Retina pixels)", isOn: model.boolBinding("HIDPI"))
-                Text("Captures the primary display at backing (Retina) resolution — crisper, ~4× the "
-                    + "pixels. Best with H.264 and a fast client; mstsc can feel laggy at HiDPI.")
+                Toggle(L("Sharp text"), isOn: model.boolBinding("LOSSLESS_TEXT", default: true))
+                    .disabled(!model.bool("ENABLE_H264", default: true))
+                Text(L("When the screen is still, text and interface details are sent again without compression, so they look crisp rather than slightly blurred. H.264 only; one-monitor sessions."))
+                    .font(.caption).foregroundColor(.secondary)
+            }
+            Section {
+                Toggle(L("HiDPI capture (Retina pixels)"), isOn: model.boolBinding("HIDPI"))
+                Text(L("Captures the primary display at backing (Retina) resolution — crisper, ~4× the pixels. Best with H.264 and a fast client; mstsc can feel laggy at HiDPI."))
                     .font(.caption).foregroundColor(.secondary)
             }
         }
-        .formStyle(.grouped)
     }
 }
 
 private struct AudioTab: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
-        Form {
+        // Sections only: the Media or Advanced pane supplies the Form.
+        Group {
             Section {
-                Toggle("AAC audio", isOn: model.boolBinding("ENABLE_AAC"))
-                Text("Compresses forwarded audio as AAC-LC (~11× less bandwidth than PCM). Clients "
-                    + "without AAC fall back to PCM. Adds ~40–50 ms latency, so it's off by default.")
+                Toggle(L("AAC audio"), isOn: model.boolBinding("ENABLE_AAC"))
+                Text(L("Compresses forwarded audio as AAC-LC (~11× less bandwidth than PCM). Clients without AAC fall back to PCM. Adds ~40–50 ms latency, so it's off by default."))
                     .font(.caption).foregroundColor(.secondary)
             }
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -338,53 +373,68 @@ private struct DisplayTab: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
         Form {
-            Section("Virtual display") {
-                Toggle("Headless virtual display", isOn: model.boolBinding("VIRTUAL_DISPLAY"))
-                Text("Serves a headless display at the resolution below instead of mirroring the "
-                    + "physical panel — the local Mac screen stays free.")
-                    .font(.caption).foregroundColor(.secondary)
-                Picker("Resolution", selection: Binding(
+            Section(L("Virtual display")) {
+                // Each caption is the toggle's second line: a grouped form
+                // renders it as a wrapping subtitle. As a separate Text row it
+                // was cut to one line here, because the Resolution menu makes
+                // the form lay this section's rows out on a single line.
+                Toggle(isOn: model.boolBinding("VIRTUAL_DISPLAY")) {
+                    Text(L("Headless virtual display"))
+                    Text(L("Serves a headless display at the resolution below instead of mirroring the physical panel — the local Mac screen stays free."))
+                }
+                Picker(L("Resolution"), selection: Binding(
                     get: { model.resolution }, set: { model.setResolution($0) })) {
                     ForEach(AppController.resolutions, id: \.2) { w, h, label in
                         Text(label).tag("\(w)x\(h)")
                     }
                 }
                 .disabled(!model.bool("VIRTUAL_DISPLAY"))
+                Toggle(isOn: model.boolBinding("RESTORE_WINDOWS_ON_DISCONNECT")) {
+                    Text(L("Move windows to the remote session while connected"))
+                    Text(L("On connect, the Mac's windows move onto the virtual display the client sees (no Ctrl+Alt+G needed); on disconnect, they move back to the Mac's screen."))
+                }
+                .disabled(!model.bool("VIRTUAL_DISPLAY"))
+                Toggle(isOn: model.boolBinding("MAIN_DISPLAY_WHILE_CONNECTED")) {
+                    Text(L("Make the remote display the main one while connected"))
+                    Text(L("The Dock, the menu bar and new windows appear in the remote session; the Mac's own screen stays on as a second display, and is main again, with the windows back on it, when the last client leaves."))
+                }
+                .disabled(!model.bool("VIRTUAL_DISPLAY") || model.primaryMode != "none")
+                Toggle(isOn: model.boolBinding("MULTI_MONITOR")) {
+                    Text(L("Use all of the client's monitors (experimental)"))
+                    Text(model.multiMonitorAllowed
+                        ? L("A client using several monitors (mstsc “Use all my monitors”, Windows App’s multiple displays) gets one remote monitor per local one, each its own virtual display. Multi-monitor sessions run at 1x; with a HiDPI virtual display, one-monitor Retina clients still get a 2x desktop.")
+                        : L("Needs the headless virtual display and “Keep local screen on” below."))
+                }
+                .disabled(!model.multiMonitorAllowed)
             }
-            Section("Primary screen (while connected)") {
-                Picker("Physical panel", selection: Binding(
+            Section(L("Primary screen (while connected)")) {
+                Picker(L("Physical panel"), selection: Binding(
                     get: { model.primaryMode }, set: { model.setPrimaryMode($0) })) {
-                    Text("Keep local screen on").tag("none")
-                    Text("Detach — move apps to remote").tag("detach")
-                    Text("Blank — keep apps on Mac (lockable)").tag("shield")
-                    Text("Blank — keep apps on Mac (can't lock)").tag("capture")
+                    Text(L("Keep local screen on")).tag("none")
+                    Text(L("Detach — move apps to remote")).tag("detach")
+                    Text(L("Blank — keep apps on Mac (lockable)")).tag("shield")
+                    Text(L("Blank — keep apps on Mac (can't lock)")).tag("capture")
                 }
                 .pickerStyle(.radioGroup)
-                Text("Detach/Blank auto-enable the virtual display. “Blank (can't lock)” uses capture — "
-                    + "while engaged the Mac CANNOT be locked. “Blank (lockable)” shields with a black "
-                    + "window and stays lockable.")
+                Text(L("Detach/Blank auto-enable the virtual display. “Blank (can't lock)” uses capture — while engaged the Mac CANNOT be locked. “Blank (lockable)” shields with a black window and stays lockable."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Lock while away (experimental)") {
+            Section(L("Lock while away (experimental)")) {
                 let headless = model.primaryMode != "none"
-                Toggle("Lock the Mac when the last client disconnects",
+                Toggle(L("Lock the Mac when the last client disconnects"),
                        isOn: model.boolBinding("LOCK_ON_DISCONNECT"))
                     .disabled(!headless)
-                Toggle("Unlock it automatically when a client reconnects",
+                Toggle(L("Unlock it automatically when a client reconnects"),
                        isOn: model.boolBinding("AUTO_UNLOCK"))
                     .disabled(!headless)
                 if !headless {
-                    Text("Needs one of the Detach/Blank modes above.")
+                    Text(L("Needs one of the Detach/Blank modes above."))
                         .font(.caption).foregroundColor(.secondary)
                 } else if model.bool("LOCK_ON_DISCONNECT") && !model.bool("AUTO_UNLOCK") {
-                    Text("Without automatic unlock you'll need to be at the Mac to unlock it — "
-                        + "a remote-only Mac would be unreachable once it locks.")
+                    Text(L("Without automatic unlock you'll need to be at the Mac to unlock it — a remote-only Mac would be unreachable once it locks."))
                         .font(.caption).foregroundColor(.orange)
                 }
-                Text("Locking starts the screen saver about 25 s after you leave; it's only a real lock "
-                    + "if “Require password after screen saver begins” is set to Immediately "
-                    + "(Lock Screen settings). Automatic unlock types your account password into the "
-                    + "lock screen — while it's unlocked, anyone at the Mac has your desktop.")
+                Text(L("Locking starts the screen saver about 25 s after you leave; it's only a real lock if “Require password after screen saver begins” is set to Immediately (Lock Screen settings). Automatic unlock types your account password into the lock screen — while it's unlocked, anyone at the Mac has your desktop."))
                     .font(.caption).foregroundColor(.secondary)
             }
         }
@@ -395,30 +445,49 @@ private struct DisplayTab: View {
 private struct InputTab: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
-        Form {
-            Section("Keyboard") {
-                Picker("Layout", selection: model.stringBinding("KEYBOARD_LAYOUT", default: "")) {
+        // Sections only: the Media or Advanced pane supplies the Form.
+        Group {
+            Section(L("Keyboard")) {
+                Picker(L("Layout"), selection: model.stringBinding("KEYBOARD_LAYOUT", default: "")) {
                     ForEach(AppController.keyboardLayouts, id: \.0) { spec, label in
                         Text(label).tag(spec)
                     }
                 }
-                Text("Auto-detected from the client by default. Pick one to force it; the Mac's own "
-                    + "input source is never changed.")
+                Text(L("The client layout is detected automatically. You can override it without changing the Mac’s input source."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Windows shortcuts") {
-                Toggle("Remap Ctrl → Cmd (copy/paste etc.)", isOn: model.boolBinding("MAP_CTRL_TO_CMD"))
+            Section(L("Windows shortcuts")) {
+                Toggle(L("Remap Ctrl → Cmd (copy/paste etc.)"), isOn: model.boolBinding("MAP_CTRL_TO_CMD"))
                 if model.bool("MAP_CTRL_TO_CMD") {
                     ExcludeAppsView(model: model)
                 }
             }
-            Section("App switching") {
-                Toggle("Option+Tab switches apps", isOn: model.boolBinding("ALT_TAB_SWITCH"))
-                Toggle("App-switcher HUD overlay", isOn: model.boolBinding("APP_SWITCHER_HUD"))
-                Toggle("Un-minimize on Cmd+Tab", isOn: model.boolBinding("UNMINIMIZE"))
+            Section(L("Mouse")) {
+                Toggle(L("Reverse scroll direction"), isOn: model.boolBinding("REVERSE_SCROLL"))
+                Text(L("For a Mac with natural scrolling on, if remote scrolling comes out backwards."))
+                    .font(.caption).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Picker(L("Cursor pointer scale"), selection: Binding(
+                    get: { model.cursorScale },
+                    set: { model.setCursorScale($0) })) {
+                    ForEach(SettingsModel.cursorScalePresets, id: \.0) { tag, label in
+                        Text(label).tag(tag)
+                    }
+                    if !SettingsModel.cursorScalePresets.contains(where: { $0.0 == model.cursorScale }) {
+                        Text(L("%@× (custom)", model.cursorScale)).tag(model.cursorScale)
+                    }
+                }
+                Text(L("Raise this (e.g. 1.5× or 2.0×) to match your client’s display scale when a client upscales a fixed desktop resolution while drawing the pointer at 1:1 device pixels."))
+                    .font(.caption).foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Section(L("App switching")) {
+                Toggle(L("Option+Tab switches apps"), isOn: model.boolBinding("ALT_TAB_SWITCH"))
+                Toggle(L("Option+Q quits apps"), isOn: model.boolBinding("ALT_Q_QUIT"))
+                Toggle(L("App-switcher HUD overlay"), isOn: model.boolBinding("APP_SWITCHER_HUD"))
+                Toggle(L("Un-minimize on Cmd+Tab"), isOn: model.boolBinding("UNMINIMIZE"))
             }
         }
-        .formStyle(.grouped)
     }
 }
 
@@ -428,8 +497,7 @@ private struct ExcludeAppsView: View {
         let custom = model.excludeList().filter { bundle in
             !AppController.remapExcludeApps.contains { $0.0 == bundle }
         }
-        Text("Keep Ctrl unmapped in these apps (e.g. editors with an embedded terminal, so Ctrl+C "
-            + "stays SIGINT). Standalone terminals are auto-excluded.")
+        Text(L("Keep Ctrl unmapped in these apps (e.g. editors with an embedded terminal, so Ctrl+C stays SIGINT). Standalone terminals are auto-excluded."))
             .font(.caption).foregroundColor(.secondary)
         ForEach(AppController.remapExcludeApps, id: \.0) { bundle, label in
             Toggle(label, isOn: Binding(
@@ -442,9 +510,9 @@ private struct ExcludeAppsView: View {
                 set: { model.toggleExclude(bundle, $0) }))
         }
         HStack {
-            Button("Add app…") { model.addExcludeApp() }
+            Button(L("Add app…")) { model.addExcludeApp() }
             if !model.excludeList().isEmpty {
-                Button("Clear list") { model.setExcludeList([]) }
+                Button(L("Clear list")) { model.setExcludeList([]) }
             }
         }
     }
@@ -454,136 +522,167 @@ private struct RedirectionTab: View {
     @ObservedObject var model: SettingsModel
     /// Bumped after an install/remove so the driver status is re-read.
     @State private var micRefresh = 0
+    @State private var scardRefresh = 0
     var body: some View {
-        Form {
-            Text("The connecting client must also opt in to each redirection.")
+        // Sections only: the Media or Advanced pane supplies the Form.
+        Group {
+            Text(L("The connecting client must also opt in to each redirection."))
                 .font(.caption).foregroundColor(.secondary)
-            Section("Drive") {
-                Toggle("Drive redirection", isOn: model.boolBinding("ENABLE_DRIVE_REDIRECTION"))
-                Text("The client's drive mounts on the Mac as a real volume (read-write).")
+            Section(L("Drive")) {
+                Toggle(L("Drive redirection"), isOn: model.boolBinding("ENABLE_DRIVE_REDIRECTION"))
+                Text(L("The client's drive mounts on the Mac as a real volume (read-write)."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Smart card") {
-                Toggle("Smart-card redirection", isOn: model.boolBinding("ENABLE_SMARTCARD_REDIRECTION"))
-                Button("Install smart-card handler…") { model.controller.installSmartcardHandler() }
-                Text("The handler must be installed once (needs admin + a USB trigger device).")
+            Section(L("Smart card")) {
+                let status: AppController.SmartcardHandlerStatus = {
+                    _ = scardRefresh
+                    return model.smartcardHandlerStatus
+                }()
+                Toggle(L("Smart-card redirection"), isOn: model.boolBinding("ENABLE_SMARTCARD_REDIRECTION"))
+                Button(status == .updateRequired ? L("Update smart-card handler…")
+                           : L("Install smart-card handler…")) {
+                    model.controller.installSmartcardHandler()
+                    scardRefresh += 1
+                }
+                if status == .updateRequired {
+                    Text(L("The installed handler is too old. Update it to use smart cards."))
+                        .font(.caption)
+                } else if status == .installed {
+                    Text(L("Handler installed")).font(.caption)
+                }
+                Text(L("The handler must be installed once (needs admin + a USB trigger device)."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Camera") {
-                Toggle("Camera redirection", isOn: model.boolBinding("ENABLE_CAMERA_REDIRECTION"))
-                Button("Enable macrdp Camera…") { model.controller.enableCameraRedirection() }
-                Text("Presents the client's webcam as a “macrdp Camera” in Photo Booth / Zoom / "
-                    + "FaceTime. The system extension must be enabled once.")
+            Section(L("Camera")) {
+                Toggle(L("Camera redirection"), isOn: model.boolBinding("ENABLE_CAMERA_REDIRECTION"))
+                Button(L("Enable macrdp Camera…")) { model.controller.enableCameraRedirection() }
+                Text(L("Presents the client's webcam as a “macrdp Camera” in Photo Booth / Zoom / FaceTime. The system extension must be enabled once."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Microphone") {
+            Section(L("Microphone")) {
                 let status: AppController.MicDriverStatus = {
                     _ = micRefresh
-                    return model.controller.micDriverStatus()
+                    return model.micDriverStatus
                 }()
-                Toggle("Microphone redirection", isOn: model.boolBinding("ENABLE_MICROPHONE_REDIRECTION"))
+                Toggle(L("Microphone redirection"), isOn: model.boolBinding("ENABLE_MICROPHONE_REDIRECTION"))
                 HStack {
-                    Button(status == .updateAvailable ? "Update macrdp Microphone…"
-                               : "Install macrdp Microphone…") {
+                    Button(status == .updateAvailable ? L("Update macrdp Microphone…")
+                               : L("Install macrdp Microphone…")) {
                         model.controller.installMicDriver()
                         micRefresh += 1
                     }
                     .disabled(status == .installed)
                     if status != .notInstalled {
-                        Button("Remove…") {
+                        Button(L("Remove…")) {
                             model.controller.removeMicDriver()
                             micRefresh += 1
                         }
                     }
                 }
-                Text(status == .notInstalled ? "Driver: not installed"
-                        : status == .updateAvailable ? "Driver: installed — this macrdp bundles a newer one"
-                        : "Driver: installed")
+                Text(status == .notInstalled ? L("Driver not installed")
+                        : status == .updateAvailable ? L("Driver installed. A newer version is available.")
+                        : L("Driver installed"))
                     .font(.caption)
-                Text("Presents the client's microphone as “macrdp Microphone” in Zoom / FaceTime / "
-                    + "QuickTime. The driver must be installed once (admin; Core Audio restarts, "
-                    + "briefly interrupting sound). Other accounts on this Mac can listen to a live "
-                    + "stream.")
+                if status != .notInstalled {
+                    let sessionOnly: Bool? = {
+                        _ = micRefresh
+                        return model.controller.micSessionOnly()
+                    }()
+                    Toggle(L("Show “macrdp Microphone” only during a session"), isOn: Binding(
+                        get: { sessionOnly ?? false },
+                        set: { model.controller.setMicSessionOnly($0); micRefresh += 1 }))
+                        .disabled(sessionOnly == nil)
+                    Text(sessionOnly == nil
+                         ? L("Update macrdp Microphone to use this.")
+                         : L("Show the device during redirection or recording. This takes effect immediately. Some apps may need to select it again."))
+                        .font(.caption).foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Text(L("Use the client’s microphone as “macrdp Microphone” in Zoom, FaceTime and QuickTime. Installing the driver requires an administrator. Core Audio restarts, briefly interrupting sound. Other accounts on this Mac can listen to the live stream."))
                     .font(.caption).foregroundColor(.secondary)
             }
         }
-        .formStyle(.grouped)
     }
 }
 
 private struct AdvancedTab: View {
     @ObservedObject var model: SettingsModel
     var body: some View {
-        Form {
-            Section("UDP multitransport (experimental)") {
-                Toggle("Offer UDP multitransport", isOn: model.boolBinding("ENABLE_UDP_MULTITRANSPORT"))
-                Toggle("Move video onto UDP (clean link only)", isOn: model.boolBinding("UDP_MIGRATE_EGFX"))
-                    .disabled(!model.bool("ENABLE_UDP_MULTITRANSPORT"))
-                Text("Moving video onto the reliable UDP tunnel helps on a clean, low-latency link, "
-                    + "but under packet loss the picture can freeze until reconnect (audio stays on "
-                    + "TCP). Auto-enables H.264. LAN/Wi-Fi only.")
+        // Sections only: the Media or Advanced pane supplies the Form.
+        Group {
+            Section(L("UDP multitransport")) {
+                Toggle(L("Offer UDP multitransport"), isOn: model.boolBinding("ENABLE_UDP_MULTITRANSPORT"))
+                // The caption is the toggle's second line so it wraps (a separate
+                // Text row was cut to one line here).
+                Toggle(isOn: model.boolBinding("UDP_MIGRATE_EGFX")) {
+                    Text(L("Move video onto UDP (experimental, clean link only)"))
+                    Text(L("Moving video onto the reliable UDP tunnel helps on a clean, low-latency link. Under packet loss the picture can stall for a few seconds until it moves back to TCP. Auto-enables H.264. High-latency links never get UDP."))
+                }
+                .disabled(!model.bool("ENABLE_UDP_MULTITRANSPORT"))
+            }
+            Section(L("Diagnostics")) {
+                Toggle(L("Live statistics endpoint"), isOn: model.boolBinding("STATS_ENDPOINT"))
+                Text(L("Lets the Status tab show live video bitrate, link RTT and frame-rate. A private socket only your account can read; read-only, no disk writes. Takes effect after Apply."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Diagnostics") {
-                Toggle("Live statistics endpoint", isOn: model.boolBinding("STATS_ENDPOINT"))
-                Text("Lets the Status tab show live video bitrate, link RTT and frame-rate. "
-                    + "Loopback-only (127.0.0.1), read-only, no disk writes. Takes effect after Apply.")
+            Section(L("Local relay")) {
+                Toggle(L("Accept connections from a local relay"), isOn: model.boolBinding("RELAY_SOCKET"))
+                Text(L("For a tunnel or reverse proxy running on this Mac: it forwards connections through a private socket and tells macrdp each client's real address, so sign-in limits and the audit log see the actual client. Only your account can use the socket. Takes effect after Apply."))
                     .font(.caption).foregroundColor(.secondary)
             }
-            Section("Extra flags") {
-                TextField("Extra flags", text: model.stringBinding("EXTRA_FLAGS"), prompt: Text("e.g. --bitrate 6"))
-                Text("Passed verbatim to the server for anything not covered above.")
+            Section(L("Extra flags")) {
+                TextField(L("Extra flags"), text: model.stringBinding("EXTRA_FLAGS"), prompt: Text(L("e.g. --bitrate 6")))
+                Text(L("Passed verbatim to the server for anything not covered above."))
                     .font(.caption).foregroundColor(.secondary)
             }
             Section {
-                Button("Edit config.env directly…") { model.controller.editConfig() }
-                Button("Open Logs") { model.controller.openLogs() }
+                Button(L("Edit config.env directly…")) { model.controller.editConfig() }
+                Button(L("Open Logs")) { model.controller.openLogs() }
             }
         }
-        .formStyle(.grouped)
     }
 }
 
 private struct PermissionsTab: View {
     @ObservedObject var model: SettingsModel
-    @State private var screen: Bool?
-    @State private var accessibility: Bool?
 
     var body: some View {
-        Form {
-            Text("macrdp needs these grants (owned by the server binary, not this controller). "
-                + "Status is read from the server log.")
-                .font(.caption).foregroundColor(.secondary)
-            Section("Screen Recording") {
-                permRow(granted: screen) { model.controller.openScreenRecording() }
+        PermissionSummary(model: model.controller.setupModel)
+    }
+}
+
+private struct PermissionSummary: View {
+    @ObservedObject var model: SetupModel
+
+    var body: some View {
+        Section(L("Permissions")) {
+            row(L("Screen Recording"), .screen)
+            row(L("Accessibility"), .accessibility)
+            HStack {
+                Button(L("Setup Guide…")) { model.controller.showSetupGuide() }
+                Spacer()
+                if model.running && model.needsRestart && model.granted {
+                    Button(L("Restart Server…")) { model.restart() }
+                }
+                Button(L("Refresh status")) { model.request(.check) }
+                    .disabled(!model.canRequest(.check))
             }
-            Section("Accessibility") {
-                permRow(granted: accessibility) { model.controller.openAccessibility() }
-            }
-            Button("Refresh status") { refresh() }
+            GuidePreference()
+            Text(hint).font(.caption).foregroundColor(.secondary)
         }
-        .formStyle(.grouped)
-        .onAppear(perform: refresh)
+        .onAppear { model.request(.check) }
     }
 
-    private func refresh() {
-        let ps = model.controller.permissionStatus()
-        screen = ps.screen
-        accessibility = ps.accessibility
+    private var hint: String {
+        if let hint = model.permissionHint { return hint }
+        return L("The server reports its own permissions. Use the setup guide to add macrdp.app.")
     }
 
-    @ViewBuilder private func permRow(granted: Bool?, open: @escaping () -> Void) -> some View {
+    private func row(_ name: String, _ action: PermissionAction) -> some View {
         HStack {
-            switch granted {
-            case .some(true):
-                Label("Granted", systemImage: "checkmark.circle.fill").foregroundColor(.green)
-            case .some(false):
-                Label("Not granted", systemImage: "xmark.circle.fill").foregroundColor(.red)
-            case .none:
-                Label("Unknown — open to grant", systemImage: "questionmark.circle").foregroundColor(.secondary)
-            }
+            Text(name)
             Spacer()
-            Button("Open System Settings…", action: open)
+            PermissionActions(model: model, action: action)
         }
     }
 }
@@ -611,7 +710,7 @@ struct ConnectionInfo {
     static let none = ConnectionInfo(connected: false, ip: nil, name: nil, build: nil)
 }
 
-/// Live H.264 telemetry from the server's opt-in loopback stats endpoint.
+/// Live H.264 telemetry from the server's opt-in stats endpoint.
 struct LiveStats {
     let bitrateBps: Int
     let ceilingBps: Int
@@ -632,35 +731,46 @@ private struct StatusView: View {
 
     var body: some View {
         Form {
-            Section("Server") {
-                row("Status", stats.running ? "Running (pid \(stats.pid))" : "Stopped")
+            Section(L("Server")) {
+                HStack {
+                    Text(L("Status"))
+                    Spacer()
+                    Text(stats.running ? L("Running (PID %@)", String(stats.pid)) : L("Stopped"))
+                        .foregroundColor(.secondary).textSelection(.enabled)
+                    if stats.running {
+                        Button(L("Restart")) { act { $0.restart() } }
+                        Button(L("Stop")) { act { $0.stop() } }
+                    } else {
+                        Button(L("Start")) { act { $0.start() } }
+                    }
+                }
                 if stats.running {
-                    row("Uptime", stats.uptime.isEmpty ? "—" : stats.uptime)
-                    row("Memory", String(format: "%.0f MB  (%.1f%% of RAM)", stats.rssMB, stats.memPct))
-                    row("CPU", String(format: "%.1f%%", stats.cpu))
+                    row(L("Uptime"), stats.uptime.isEmpty ? "—" : stats.uptime)
+                    row(L("Memory"), L("%@ MB (%@% of RAM)", String(format: "%.0f", stats.rssMB),
+                                         String(format: "%.1f", stats.memPct)))
+                    row(L("CPU"), String(format: "%.1f%%", stats.cpu))
                 }
             }
-            Section("Connection") {
+            Section(L("Connection")) {
                 if conn.connected {
-                    row("Client", conn.name ?? "connected")
-                    if let ip = conn.ip { row("Address", ip) }
-                    if let b = conn.build { row("Windows build", b) }
+                    row(L("Client"), conn.name ?? L("connected"))
+                    if let ip = conn.ip { row(L("Address"), ip) }
+                    if let b = conn.build { row(L("Windows build"), b) }
                 } else {
-                    Text(stats.running ? "No client connected." : "Server not running.")
+                    Text(stats.running ? L("No client connected.") : L("Server not running."))
                         .foregroundColor(.secondary)
                 }
             }
             if conn.connected {
-                Section("Video (H.264)") {
+                Section(L("Video (H.264)")) {
                     if let l = live {
-                        row("Bitrate", bitrateText(l))
-                        row("Frame rate", "\(l.fps) fps")
-                        if l.rttMs > 0 { row("Link RTT", "\(l.rttMs) ms") }
-                        if l.adaptive { row("Standing queue", "\(l.queueMs) ms") }
-                        row("Frames sent", "\(l.frames)")
+                        row(L("Bitrate"), bitrateText(l))
+                        row(L("Frame rate"), "\(l.fps) fps")
+                        if l.rttMs > 0 { row(L("Link RTT"), "\(l.rttMs) ms") }
+                        if l.adaptive { row(L("Standing queue"), "\(l.queueMs) ms") }
+                        row(L("Frames sent"), "\(l.frames)")
                     } else {
-                        Text("Turn on “Live statistics endpoint” in Advanced (then Apply) to see "
-                            + "bitrate, link RTT and frame-rate here. Shown only over H.264.")
+                        Text(L("Turn on “Live statistics endpoint” in Advanced (then Apply) to see bitrate, link RTT and frame-rate here. Shown only over H.264."))
                             .font(.caption).foregroundColor(.secondary)
                     }
                 }
@@ -669,6 +779,14 @@ private struct StatusView: View {
         .formStyle(.grouped)
         .onAppear(perform: refresh)
         .onReceive(tick) { _ in refresh() }
+    }
+
+    /// Runs a menu action (start/stop/restart) and refreshes once the server
+    /// has had a moment to change state.
+    private func act(_ action: (AppController) -> Void) {
+        action(model.controller)
+        model.objectWillChange.send()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { refresh() }
     }
 
     private func refresh() {
@@ -691,7 +809,8 @@ private struct StatusView: View {
     private func bitrateText(_ l: LiveStats) -> String {
         let mbps = Double(l.bitrateBps) / 1_000_000
         if l.adaptive, l.ceilingBps > 0 {
-            return String(format: "%.1f Mbps  (ceiling %.0f)", mbps, Double(l.ceilingBps) / 1_000_000)
+            return L("%@ Mbps (ceiling %@)", String(format: "%.1f", mbps),
+                     String(format: "%.0f", Double(l.ceilingBps) / 1_000_000))
         }
         return String(format: "%.1f Mbps", mbps)
     }
@@ -705,7 +824,7 @@ private struct StatusView: View {
     }
 }
 
-// MARK: - Stats gathering + About (controller-side, no server change)
+// MARK: - Stats gathering (controller-side, no server change)
 
 /// Pull `client_name=…` / `client_build=…` style values out of a log line.
 private func logCapture(_ line: String, _ pattern: String) -> String? {
@@ -755,17 +874,14 @@ extension AppController {
         return ConnectionInfo(connected: true, ip: clientIP, name: name, build: build)
     }
 
-    /// Live H.264 telemetry from the server's opt-in loopback stats endpoint
-    /// (nil if it isn't enabled / not reachable). `nc` reads the single JSON line
-    /// the endpoint writes on connect, then exits when the server closes; `</dev/null`
-    /// so it never waits on stdin and `-w 1` caps it if the port isn't listening.
+    /// Live H.264 telemetry from the server's opt-in stats endpoint (nil if it
+    /// isn't enabled / not reachable): a Unix socket next to config.env that
+    /// only this user can connect to. `nc -U` reads the single JSON line the
+    /// server writes on connect; `-w 1` caps it if nothing is listening. Run
+    /// directly, not through a shell, so the path is never interpolated.
     func liveStats() -> LiveStats? {
-        // The port is interpolated into a shell command below, and config.env is
-        // user-editable — so validate it's a real port number (digits, 1…65535).
-        // A non-numeric value can never reach the shell; it falls back to 40245.
-        let raw = readConfig()["STATS_PORT"].flatMap { $0.isEmpty ? nil : $0 } ?? "40245"
-        let port = UInt16(raw).flatMap { $0 == 0 ? nil : String($0) } ?? "40245"
-        let out = run("/bin/bash", ["-c", "/usr/bin/nc -w 1 127.0.0.1 \(port) </dev/null 2>/dev/null"])
+        let socket = configURL.deletingLastPathComponent().appendingPathComponent("stats.sock").path
+        let out = run("/usr/bin/nc", ["-U", "-w", "1", socket])
         guard let data = out.stdout.data(using: .utf8),
               let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
         func int(_ k: String) -> Int { (o[k] as? NSNumber)?.intValue ?? 0 }
@@ -774,31 +890,5 @@ extension AppController {
             bitrateBps: int("bitrate_bps"), ceilingBps: int("ceiling_bps"),
             rttMs: int("rtt_ms"), queueMs: int("queue_delay_ms"),
             fps: int("fps"), frames: int("frames_sent"), adaptive: bool("adaptive"))
-    }
-
-    /// The standard macOS About panel, populated with the app version + a short
-    /// description + the live server status.
-    @objc func showAbout() {
-        NSApp.setActivationPolicy(.regular)
-        NSApp.activate(ignoringOtherApps: true)
-        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
-        let st = agentState()
-        let statusLine: String
-        if let pid = st.pid { statusLine = "Server: running (pid \(pid))" }
-        else if st.loaded { statusLine = "Server: installed, stopped" }
-        else { statusLine = "Server: not installed" }
-        let body = "Native RDP server for macOS.\n\n"
-            + "RDP clients connect over TLS to your Mac and get the desktop with keyboard, "
-            + "mouse, clipboard and audio — plus optional H.264 video, headless virtual "
-            + "displays, and drive / smart-card / camera / USB redirection.\n\n"
-            + statusLine
-        let opts: [NSApplication.AboutPanelOptionKey: Any] = [
-            .applicationName: "macrdp",
-            .applicationVersion: version,
-            .credits: NSAttributedString(
-                string: body,
-                attributes: [.font: NSFont.systemFont(ofSize: 11), .foregroundColor: NSColor.labelColor]),
-        ]
-        NSApp.orderFrontStandardAboutPanel(options: opts)
     }
 }

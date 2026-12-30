@@ -1,6 +1,6 @@
 //! Opt-in live-telemetry endpoint (`--stats-endpoint`, default OFF).
 //!
-//! A tiny **loopback-only, read-only** TCP listener that serves a JSON snapshot
+//! A tiny **read-only** Unix-socket listener that serves a JSON snapshot
 //! of the current H.264 session — live bitrate, link RTT, standing queue delay,
 //! frame rate, frames sent, and the session dimensions — on each connection. It
 //! exists so the menu-bar controller's Status pane can show live "connection
@@ -15,26 +15,24 @@
 //! **Default runtime path unchanged when off.** The endpoint is created only
 //! when enabled; when it isn't, [`global`] returns `None`, so every update site
 //! in the hot path is a single `Option` check that compiles to a no-op. The
-//! listener binds `127.0.0.1` only (never routable) and never reads request
-//! bytes — it just writes one JSON line and closes. It carries only the local
-//! session's own metrics; the trust boundary is the same single-user, loopback
-//! model as the other helper channels (see docs/macos-gotchas.md).
+//! socket is `~/Library/Application Support/macrdp/stats.sock` ([`socket_path`]),
+//! mode 0600, and a connection from any other user is dropped unanswered, so
+//! another account on the Mac can't read the session's metrics (it used to be a
+//! TCP port on 127.0.0.1, open to every account). It never reads request bytes —
+//! it just writes one JSON line and closes.
 
-use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// The live snapshot. Every field is an atomic so the encode path can update it
 /// lock-free; the listener reads it under no lock either. Values are best-effort
 /// and eventually-consistent — a slightly stale read between updates is fine for
-/// a status display. "Connected" is deliberately NOT authoritative here (there
-/// is no reliable EGFX teardown hook — see the h264 reconnect-blank note); the
-/// controller determines connected/disconnected from `lsof` and uses these
-/// numbers only while it independently sees a live client.
+/// a status display. "Connected" is set at EGFX setup and cleared, with the
+/// other per-session values, by [`SessionStats::session_ended`] when the
+/// served connection ends.
 #[derive(Default)]
 pub struct SessionStats {
-    /// Best-effort: set true at connection setup. Not cleared reliably (no
-    /// teardown hook) — the controller gates on its own `lsof` check instead.
     pub connected: AtomicBool,
     pub width: AtomicU32,
     pub height: AtomicU32,
@@ -56,6 +54,24 @@ pub struct SessionStats {
 }
 
 impl SessionStats {
+    /// Zeroes the per-session values; `aac` is process config.
+    pub fn session_ended(&self) {
+        self.connected.store(false, Ordering::Relaxed);
+        for v in [
+            &self.width,
+            &self.height,
+            &self.bitrate_bps,
+            &self.ceiling_bps,
+            &self.rtt_ms,
+            &self.queue_delay_ms,
+            &self.fps,
+        ] {
+            v.store(0, Ordering::Relaxed);
+        }
+        self.frames_sent.store(0, Ordering::Relaxed);
+        self.adaptive.store(false, Ordering::Relaxed);
+    }
+
     fn to_json(&self) -> String {
         format!(
             concat!(
@@ -95,36 +111,38 @@ pub fn global() -> Option<&'static Arc<SessionStats>> {
     GLOBAL.get()
 }
 
-/// Endpoint port (`MACRDP_STATS_PORT`, default 40245 — next after the shield
-/// helper's 40244).
-pub fn default_port() -> u16 {
-    std::env::var("MACRDP_STATS_PORT")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(40245)
+/// Where the endpoint listens and the controller connects:
+/// `$HOME/Library/Application Support/macrdp/stats.sock`.
+pub fn socket_path() -> Option<PathBuf> {
+    crate::local_socket::app_support_path("stats.sock")
 }
 
-/// Serve the snapshot on `127.0.0.1:port`, one JSON line per connection, until
-/// the process exits. Read-only; the request body (if any) is ignored.
-pub async fn serve(port: u16, stats: Arc<SessionStats>) {
+/// Serve the snapshot on the Unix socket at `path`, one JSON line per
+/// connection from this user, until the process exits. Read-only; the request
+/// body (if any) is ignored.
+pub async fn serve(path: PathBuf, stats: Arc<SessionStats>) {
     use tokio::io::AsyncWriteExt;
-    let listener = match tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+    let listener = match crate::local_socket::bind_private(&path) {
         Ok(l) => l,
         Err(e) => {
-            tracing::warn!(port, error = %e, "stats endpoint: bind failed — live telemetry unavailable");
+            tracing::warn!(path = %path.display(), error = %e, "stats endpoint: not listening — live telemetry unavailable");
             return;
         }
     };
-    tracing::info!(port, "stats endpoint listening (loopback, read-only)");
+    tracing::info!(path = %path.display(), "stats endpoint listening (this user only, read-only)");
     loop {
         match listener.accept().await {
             Ok((mut sock, _)) => {
+                if !crate::local_socket::peer_allowed(&sock, false) {
+                    tracing::debug!("stats endpoint: refusing a connection from another user");
+                    continue;
+                }
                 let body = stats.to_json();
                 // Handle inline (no per-connection task spawn) so a local process
-                // that hammers the port can't spawn unbounded tasks; the response
-                // is a couple hundred bytes to a loopback socket, so serializing
-                // one poll every ~2 s is fine. A short timeout keeps a client that
-                // connects but never reads from wedging the accept loop.
+                // that hammers the socket can't spawn unbounded tasks; the response
+                // is a couple hundred bytes, so serializing one poll every ~2 s is
+                // fine. A short timeout keeps a client that connects but never
+                // reads from wedging the accept loop.
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                     let _ = sock.write_all(body.as_bytes()).await;
                     let _ = sock.write_all(b"\n").await;
@@ -140,6 +158,56 @@ pub async fn serve(port: u16, stats: Arc<SessionStats>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    fn temp_socket(name: &str) -> PathBuf {
+        // Short: a Unix socket path is limited to 104 bytes on macOS.
+        PathBuf::from(format!("/tmp/macrdp-st-{name}-{}.sock", std::process::id()))
+    }
+
+    async fn read_line(path: &Path) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut s = tokio::net::UnixStream::connect(path).await.unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn the_socket_serves_this_user_one_json_line_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = temp_socket("serve");
+        let _ = std::fs::remove_file(&path);
+        let task = tokio::spawn(serve(path.clone(), Arc::new(SessionStats::default())));
+        for _ in 0..50 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let line = read_line(&path).await;
+        assert!(line.starts_with('{') && line.ends_with("}\n"), "{line:?}");
+        task.abort();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_stale_socket_is_replaced_but_a_live_one_is_left_alone() {
+        let path = temp_socket("stale");
+        let _ = std::fs::remove_file(&path);
+        // A socket file nobody serves (left by a crash).
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let live = crate::local_socket::bind_private(&path).expect("a stale socket is replaced");
+        // Now a server answers on it: a second bind must not take it over.
+        let err =
+            crate::local_socket::bind_private(&path).expect_err("a live socket is left alone");
+        assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse);
+        drop(live);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn json_shape_is_stable_and_parseable() {
@@ -157,6 +225,25 @@ mod tests {
         assert!(j.contains("\"width\":1920"));
         assert!(j.contains("\"bitrate_bps\":4000000"));
         assert!(j.contains("\"fps\":60"));
+    }
+
+    #[test]
+    fn session_end_reports_disconnected_and_zeros() {
+        let s = SessionStats::default();
+        s.connected.store(true, Ordering::Relaxed);
+        s.width.store(3024, Ordering::Relaxed);
+        s.bitrate_bps.store(5_000_000, Ordering::Relaxed);
+        s.frames_sent.store(900, Ordering::Relaxed);
+        s.adaptive.store(true, Ordering::Relaxed);
+        s.aac.store(true, Ordering::Relaxed);
+        s.session_ended();
+        let j = s.to_json();
+        assert!(j.contains("\"connected\":false"));
+        assert!(j.contains("\"width\":0"));
+        assert!(j.contains("\"bitrate_bps\":0"));
+        assert!(j.contains("\"frames_sent\":0"));
+        assert!(j.contains("\"adaptive\":false"));
+        assert!(j.contains("\"aac\":true"), "aac is process config");
     }
 
     #[test]
