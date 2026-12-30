@@ -46,28 +46,33 @@ If the link breaks (app in the background, network change, the Mac going from it
 reconnects by itself for up to a minute. It does not after a failed login, or when another device takes the session over.
 
 **Macs**: the first screen lists your Macs. Tap one to connect, ⓘ to change it, swipe left to remove it. Passwords are
-in the iOS Keychain.
+in the iOS Keychain. A Mac can have a second address (home and Tailscale, say): the app tries the first, 0.4 s later the
+second as well, and uses the first one that is your Mac.
 
 **Sound** from the Mac plays on the phone, also when the ring switch is on silent; turn it off in the menu.
+With `ENABLE_AAC=1` on the Mac it takes about 0.13 Mbit/s in place of 1.4 (other clients that accept AAC then get it too).
 
 **Clipboard**: text copied on the Mac can be pasted on the phone. What the Mac had copied before you connected is left
 out, so connecting never replaces what you copied on the phone. The other way, use Type Phone Clipboard in the menu.
 
+**Images and files**: copy them on the Mac, then tap the arrow button that appears (or "Copied on the Mac" in the menu). An
+image goes to the phone's clipboard, files to the share sheet. To send some, choose Photos… or Files… in the menu, then
+paste on the Mac with ⌘V.
+
+**Picture**: H.265 with this fork's macrdp, H.264 with any other. Measured with the Mac's hardware encoder at 1920×1248,
+H.265 looks better at the same bitrate up to about 4 Mbit/s (by 1.5 to 5 dB at 1 Mbit/s). Above 8, scrolling text is
+slightly better in H.264. On mobile data also set `ADAPTIVE_BITRATE=1` and `H264_MAX_UNACKED_FRAMES=8` on the Mac.
+
 ## Which Mac it talks to
 
-macrdp's certificate is self-signed, so the app remembers each address's key at the first successful login. If another
-key shows up there later, it stops before sending anything about the account and asks. The first connection to an address
+macrdp's certificate is self-signed, so the app remembers each Mac's key at the first successful login. If another
+key shows up there later, it stops before sending anything about the account and asks. The first connection to a Mac
 is taken on trust: make it on a network you trust. `packaging/install-loginwindow.sh` gives the login window the same
 certificate as the desktop, so going from one to the other does not set this off.
 
 ## Not done yet
 
-- A server reactivation (for example on resize) drops the link; the app then reconnects.
-- Images and files over the clipboard, built-in tsnet. A Mac reached both at home and over Tailscale needs two entries.
-- Sound is uncompressed (1.4 Mbit/s while something plays, nothing during silence). macrdp can send AAC (`ENABLE_AAC=1`);
-  the app cannot decode it yet.
-- H.265 between this app and macrdp, to use less bandwidth than today's H.264 (AVC420). Next in line if the picture path is
-  worked on; both ends need it, and other RDP clients would stay on H.264. The saving is not measured yet.
+- Built-in tsnet: use the Tailscale app.
 - Windows hosts: they connect, but the picture is garbled. Not planned for now. From reading the code (not tested), the
   ironrdp EGFX client drops AVC444 and progressive RemoteFX, and decodes ClearCodec and Planar without drawing them. A fix
   needs at least ClearCodec/Planar drawn, AVC444's base picture shown, and "Prioritize H.264/AVC 444" enabled on the host.

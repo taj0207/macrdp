@@ -1,4 +1,4 @@
-//! H.264 → RGBA via VideoToolbox (hardware decode on iPhone and Mac).
+//! H.264 or H.265 → RGBA via VideoToolbox (hardware decode on iPhone and Mac).
 //!
 //! EGFX hands us one AVC420 access unit per call in AVC framing (4-byte big-endian
 //! length per NAL). SPS/PPS arrive in-band on keyframes; we pull them out to build
@@ -53,6 +53,15 @@ unsafe extern "C" {
         pointers: *const *const u8,
         sizes: *const usize,
         nal_header_len: c_int,
+        out: *mut CfTypeRef,
+    ) -> OsStatus;
+    fn CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+        allocator: CfTypeRef,
+        count: usize,
+        pointers: *const *const u8,
+        sizes: *const usize,
+        nal_header_len: c_int,
+        extensions: CfTypeRef,
         out: *mut CfTypeRef,
     ) -> OsStatus;
     fn CMBlockBufferCreateWithMemoryBlock(
@@ -113,6 +122,8 @@ extern "C" fn on_output(ref_con: *mut c_void, _: *mut c_void, status: OsStatus, 
 }
 
 pub struct VtDecoder {
+    /// Present only in H.265.
+    vps: Vec<u8>,
     sps: Vec<u8>,
     pps: Vec<u8>,
     fmt: CfTypeRef,
@@ -126,6 +137,7 @@ unsafe impl Send for VtDecoder {}
 impl VtDecoder {
     pub fn new() -> Self {
         Self {
+            vps: Vec::new(),
             sps: Vec::new(),
             pps: Vec::new(),
             fmt: ptr::null(),
@@ -150,12 +162,18 @@ impl VtDecoder {
 
     fn build(&mut self) -> DecoderResult<()> {
         self.teardown();
-        let ptrs = [self.sps.as_ptr(), self.pps.as_ptr()];
-        let sizes = [self.sps.len(), self.pps.len()];
+        let ptrs = [self.vps.as_ptr(), self.sps.as_ptr(), self.pps.as_ptr()];
+        let sizes = [self.vps.len(), self.sps.len(), self.pps.len()];
         let mut fmt = ptr::null();
-        let st = unsafe { CMVideoFormatDescriptionCreateFromH264ParameterSets(ptr::null(), 2, ptrs.as_ptr(), sizes.as_ptr(), 4, &mut fmt) };
+        let st = unsafe {
+            if self.vps.is_empty() {
+                CMVideoFormatDescriptionCreateFromH264ParameterSets(ptr::null(), 2, ptrs[1..].as_ptr(), sizes[1..].as_ptr(), 4, &mut fmt)
+            } else {
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(ptr::null(), 3, ptrs.as_ptr(), sizes.as_ptr(), 4, ptr::null(), &mut fmt)
+            }
+        };
         if st != 0 {
-            return Err(DecoderError::msg(format!("CMVideoFormatDescriptionCreateFromH264ParameterSets {st}")));
+            return Err(DecoderError::msg(format!("CMVideoFormatDescriptionCreateFromParameterSets {st}")));
         }
         // Ask for BGRA so the copy-out below is a byte swizzle, not a colour conversion.
         let key = unsafe { CFString::wrap_under_get_rule(kCVPixelBufferPixelFormatTypeKey) };
@@ -270,8 +288,21 @@ impl H264Decoder for VtDecoder {
     fn decode(&mut self, data: &[u8]) -> DecoderResult<DecodedFrame> {
         let mut avcc = Vec::with_capacity(data.len());
         let mut params_changed = false;
-        for nal in nals(data).into_iter().filter(|n| !n.is_empty()) {
-            match nal[0] & 0x1f {
+        let nals: Vec<_> = nals(data).into_iter().filter(|n| !n.is_empty()).collect();
+        // A keyframe starts with its parameter sets: an H.265 VPS (0x40) or an H.264 SPS.
+        match nals.first().map(|n| n[0]) {
+            Some(0x40) if self.vps != nals[0] => (self.vps, params_changed) = (nals[0].to_vec(), true),
+            Some(b) if b & 0x9f == 0x07 && !self.vps.is_empty() => (self.vps, params_changed) = (Vec::new(), true),
+            _ => {}
+        }
+        for nal in nals {
+            // H.265 numbers these 32 to 35; map them to H.264's.
+            let kind = if self.vps.is_empty() {
+                nal[0] & 0x1f
+            } else {
+                match nal[0] >> 1 & 0x3f { 32 | 35 => 9, 33 => 7, 34 => 8, _ => 0 }
+            };
+            match kind {
                 7 if self.sps != nal => (self.sps, params_changed) = (nal.to_vec(), true),
                 8 if self.pps != nal => (self.pps, params_changed) = (nal.to_vec(), true),
                 7 | 8 | 9 => {}
@@ -295,6 +326,7 @@ impl H264Decoder for VtDecoder {
 
     fn reset(&mut self) {
         self.teardown();
+        self.vps.clear();
         self.sps.clear();
         self.pps.clear();
     }
@@ -315,6 +347,20 @@ mod tests {
     fn splits_annexb_with_3_and_4_byte_start_codes() {
         let data = [0, 0, 0, 1, 0x67, 1, 0, 0, 1, 0x68, 2, 0, 0, 0, 1, 0x65, 3, 4];
         assert_eq!(nals(&data), vec![&[0x67, 1][..], &[0x68, 2][..], &[0x65, 3, 4][..]]);
+    }
+
+    /// Two frames macrdp encoded (its `encodes_h265` test writes the file).
+    #[test]
+    fn decodes_macrdps_h265() {
+        let mut data = &include_bytes!("../tests/hevc.bin")[..];
+        let mut decoder = VtDecoder::new();
+        for _ in 0..2 {
+            let len = u32::from_be_bytes(data[..4].try_into().unwrap()) as usize;
+            let frame = decoder.decode(&data[4..4 + len]).unwrap();
+            let px = &frame.data()[..4];
+            assert!([0xcc, 0x77, 0x33].iter().zip(px).all(|(a, b)| u8::abs_diff(*a, *b) < 6), "{px:x?}");
+            data = &data[4 + len..];
+        }
     }
 
     #[test]

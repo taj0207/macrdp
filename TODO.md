@@ -9,18 +9,13 @@ then delete; promote a parked item to *In flight* when work actually starts.
 
 The rest of this file comes from upstream. Agreed 2026-12-30.
 
-- [ ] **2. iOS app: AAC sound.** PCM takes 1.4 Mbit/s while something plays, AAC about 0.13. macrdp has it
-  (`ENABLE_AAC=1`, off on this Mac; Windows clients that accept it then get AAC too); the app has to offer and decode it
-  (`ios/core/src/side.rs`, `SoundPlayer.swift`).
-- [ ] **3. Adaptive bitrate for mobile data.** Try `ADAPTIVE_BITRATE=1` (off on this Mac) with the iPhone on cellular. Known
-  issue below: video can stay blocky for a while after congestion.
-- [ ] **4. iOS app: two addresses for one Mac** (home and Tailscale), using whichever answers. The remembered key must be the
-  Mac's, not the address's.
-- [ ] **5. iOS app: copy images and files**, not only text.
-- [ ] **6. iOS app: follow a resolution change without disconnecting** (Deactivation-Reactivation; the `shortcut:` in
-  `ios/core/src/lib.rs`). The app reconnects by itself today.
-- [ ] **7. iOS app: H.265 between the app and macrdp**, to use less than H.264. Both ends need it; other clients stay on
-  H.264. Measure the saving first.
+- [ ] **Try the iPhone app and this macrdp together on the real devices, then on mobile data.** Items 2 to 7 (AAC sound, two
+  addresses, images and files, resizing, H.265) are built and tested against `ios/core/examples/fakemac.rs` and the unit
+  tests, not yet on the iPhone with the installed macrdp. AAC needs `ENABLE_AAC=1` on this Mac.
+- [ ] **3. Settings for mobile data: `ADAPTIVE_BITRATE=1` with `H264_MAX_UNACKED_FRAMES=8`** (both off on this Mac). Measured
+  2026-12-31 with the real encoder and controller over a simulated link (1.5 Mbit/s, 60 ms round trip, hard-to-compress
+  scrolling picture, 6 Mbit/s ceiling): by default the picture ran 9 s late, and still did with adaptive bitrate alone,
+  because the first seconds' backlog never drained. With the cap as well it was 4 s late after 12 s, and with H.265 too under 0.1 s.
 
 ## In flight (needs an action)
 

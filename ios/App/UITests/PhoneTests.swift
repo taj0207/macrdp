@@ -5,7 +5,8 @@ final class PhoneTests: XCTestCase {
     func testPhoneControls() {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchEnvironment = ["MRC_HOST": "127.0.0.1", "MRC_PORT": "3399", "MRC_USER": "test", "MRC_PASSWORD": "test"]
+        app.launchEnvironment = ["MRC_HOST": "192.0.2.1", "MRC_HOST2": "127.0.0.1", // the first one never answers
+                                 "MRC_PORT": "3399", "MRC_USER": "test", "MRC_PASSWORD": "test"]
         app.launch()
         let keyboard = app.buttons["keyboard"]
         XCTAssertTrue(keyboard.waitForExistence(timeout: 15))
@@ -31,6 +32,8 @@ final class PhoneTests: XCTestCase {
         app.typeText("Hi好\n")
         app.typeText(XCUIKeyboardKey.delete.rawValue)
         keyboard.tap()
+
+        filesAndImages(app)
 
         XCUIDevice.shared.orientation = .landscapeLeft
         sleep(1)
@@ -76,8 +79,10 @@ final class PhoneTests: XCTestCase {
 
         let row = app.staticTexts["Closed port"]
         XCTAssertTrue(row.waitForExistence(timeout: 5))
+        let failed = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'Closed port: disconnected'")).firstMatch
         row.tap() // the password comes from the Keychain
-        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'Closed port: disconnected'")).firstMatch.waitForExistence(timeout: 15))
+        if !failed.waitForExistence(timeout: 5) { row.tap() } // iOS's password offer can still swallow the first tap
+        XCTAssertTrue(failed.waitForExistence(timeout: 15))
         shot("list")
 
         app.buttons["Edit Closed port"].tap()
@@ -115,6 +120,48 @@ final class PhoneTests: XCTestCase {
         row.swipeLeft()
         app.buttons["Delete"].tap()
         XCTAssertTrue(row.waitForNonExistence(timeout: 5))
+    }
+
+    /// Typing 7, 8 and 9 makes the fake Mac copy an image, copy files, and change its screen size.
+    private func filesAndImages(_ app: XCUIApplication) {
+        let keyboard = app.buttons["keyboard"], fetch = app.buttons["fetch"]
+        func type(_ key: String) {
+            keyboard.tap()
+            sleep(1)
+            app.typeText(key)
+            keyboard.tap()
+        }
+        type("7")
+        XCTAssertTrue(fetch.waitForExistence(timeout: 5))
+        fetch.tap()
+        XCTAssertTrue(app.staticTexts["The image is ready to paste on this device."].waitForExistence(timeout: 5))
+
+        type("8")
+        sleep(1)
+        app.buttons["menu"].tap()
+        shot("offer")
+        app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Get 2 Files'")).firstMatch.tap()
+        let share = app.otherElements["ActivityListView"]
+        XCTAssertTrue(share.waitForExistence(timeout: 15))
+        sleep(1)
+        shot("share")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.1)).tap() // outside the sheet
+        XCTAssertTrue(share.waitForNonExistence(timeout: 5))
+
+        app.buttons["menu"].tap()
+        app.buttons["Photos…"].tap()
+        let photo = app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo'")).firstMatch
+        XCTAssertTrue(photo.waitForExistence(timeout: 20))
+        sleep(1)
+        photo.tap()
+        shot("photos")
+        app.buttons["Add"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["Ready: paste on the Mac with ⌘V."].waitForExistence(timeout: 20))
+        sleep(2)
+
+        type("9")
+        sleep(2)
+        shot("resized")
     }
 
     /// Two- and three-finger slides, with fingers landing together and one after another.

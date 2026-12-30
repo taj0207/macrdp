@@ -1,6 +1,6 @@
 import AVFoundation
 
-/// Plays the Mac's sound: 16-bit stereo PCM at 44.1 kHz, in pieces of about 20 ms.
+/// Plays the Mac's sound: 44.1 kHz stereo in pieces of about 20 ms, 16-bit PCM or AAC.
 /// `play` may be called from any thread; everything else happens on `queue`.
 final class SoundPlayer {
     private let queue = DispatchQueue(label: "sound", qos: .userInteractive)
@@ -16,26 +16,34 @@ final class SoundPlayer {
     /// More than this waiting (the network stalled, then caught up): drop pieces, or the sound stays late.
     private let limit = 11_025 // 0.25 s
 
-    func play(_ pcm: Data) {
+    private lazy var aac = AacDecoder(output: format)
+
+    func play(_ data: Data, aac isAac: Bool) {
         queue.async { [self] in
-            guard running() else { return }
-            let frames = pcm.count / 4
-            guard frames > 0, queued + frames <= limit else { return }
-            if queued == 0 { schedule(cushion) { _, _ in } }
-            schedule(frames) { left, right in
-                pcm.withUnsafeBytes { raw in
-                    for i in 0..<frames {
-                        left[i] = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4, as: Int16.self))) / 32_768
-                        right[i] = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4 + 2, as: Int16.self))) / 32_768
-                    }
+            guard running(), let sound = isAac ? aac?.decode(data) : pcm(data) else { return }
+            guard sound.frameLength > 0, queued + Int(sound.frameLength) <= limit else { return }
+            if queued == 0, let silence = buffer(cushion) { schedule(silence) }
+            schedule(sound)
+        }
+    }
+
+    private func pcm(_ data: Data) -> AVAudioPCMBuffer? {
+        let frames = data.count / 4
+        guard let sound = buffer(frames), let out = sound.floatChannelData else { return nil }
+        data.withUnsafeBytes { raw in
+            for i in 0..<frames {
+                for c in 0..<2 {
+                    out[c][i] = Float(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 4 + c * 2, as: Int16.self))) / 32_768
                 }
             }
         }
+        return sound
     }
 
     func stop() {
         queue.async { [self] in
             nextStart = .distantPast
+            aac = AacDecoder(output: format) // the next connection is a new stream
             guard engine.isRunning else { return }
             player.stop()
             engine.stop()
@@ -43,12 +51,17 @@ final class SoundPlayer {
         }
     }
 
-    private func schedule(_ frames: Int, _ fill: (UnsafeMutablePointer<Float>, UnsafeMutablePointer<Float>) -> Void) {
-        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
-              let channels = buffer.floatChannelData else { return }
+    /// `frames` of silence.
+    private func buffer(_ frames: Int) -> AVAudioPCMBuffer? {
+        guard frames > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)),
+              let channels = buffer.floatChannelData else { return nil }
         buffer.frameLength = AVAudioFrameCount(frames)
         for c in 0..<2 { channels[c].update(repeating: 0, count: frames) }
-        fill(channels[0], channels[1])
+        return buffer
+    }
+
+    private func schedule(_ buffer: AVAudioPCMBuffer) {
+        let frames = Int(buffer.frameLength)
         queued += frames
         // Also called for pieces thrown away by player.stop().
         player.scheduleBuffer(buffer, completionCallbackType: .dataConsumed) { [weak self] _ in
@@ -79,5 +92,37 @@ final class SoundPlayer {
             NSLog("sound: %@", error.localizedDescription)
             return false
         }
+    }
+}
+
+/// Raw AAC-LC access units, as macrdp sends them: no headers, 1024 frames each, 44.1 kHz stereo.
+final class AacDecoder {
+    private let converter: AVAudioConverter
+    private let output: AVAudioFormat
+
+    init?(output: AVAudioFormat) {
+        var kind = AudioStreamBasicDescription(mSampleRate: 44_100, mFormatID: kAudioFormatMPEG4AAC, mFormatFlags: 0, mBytesPerPacket: 0,
+                                               mFramesPerPacket: 1024, mBytesPerFrame: 0, mChannelsPerFrame: 2, mBitsPerChannel: 0, mReserved: 0)
+        guard let input = AVAudioFormat(streamDescription: &kind), let converter = AVAudioConverter(from: input, to: output) else { return nil }
+        self.converter = converter
+        self.output = output
+    }
+
+    func decode(_ unit: Data) -> AVAudioPCMBuffer? {
+        guard !unit.isEmpty, let sound = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: 2048) else { return nil }
+        let packet = AVAudioCompressedBuffer(format: converter.inputFormat, packetCapacity: 1, maximumPacketSize: unit.count)
+        unit.copyBytes(to: packet.data.assumingMemoryBound(to: UInt8.self), count: unit.count)
+        packet.byteLength = UInt32(unit.count)
+        packet.packetCount = 1
+        packet.packetDescriptions?[0] = AudioStreamPacketDescription(mStartOffset: 0, mVariableFramesInPacket: 0, mDataByteSize: UInt32(unit.count))
+        var given = false
+        var error: NSError?
+        let status = converter.convert(to: sound, error: &error) { _, status in
+            status.pointee = given ? .noDataNow : .haveData
+            defer { given = true }
+            return given ? nil : packet
+        }
+        if status == .error { NSLog("AAC: %@", error?.localizedDescription ?? "?") }
+        return status == .error ? nil : sound
     }
 }

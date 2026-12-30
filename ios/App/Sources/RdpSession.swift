@@ -14,6 +14,15 @@ final class RdpSession {
 
     /// Text copied on the Mac.
     var onClipboard: ((String) -> Void)?
+    /// What `fetch` would get now.
+    var onOffer: ((Offer?) -> Void)?
+    /// The image asked for, as a BMP file.
+    var onImage: ((Data) -> Void)?
+    var onTransfer: ((Transfer) -> Void)?
+
+    enum Offer: Equatable { case image, files(count: Int, kilobytes: Int) }
+    enum Transfer { case percent(Int), done, failed }
+
     var sound: Bool // read on the session thread; a piece too many or too few is harmless
     private let player: SoundPlayer
 
@@ -21,17 +30,18 @@ final class RdpSession {
     private var framePending = false // touched on main only
     private var context: CGContext?
 
-    init(host: String, port: UInt16, user: String, password: String, width: Int, height: Int, knownKey: String?,
+    /// `hosts`: addresses of the one Mac, preferred first.
+    init(hosts: [String], port: UInt16, user: String, password: String, width: Int, height: Int, knownKey: String?,
          sound: Bool, player: SoundPlayer) {
         self.sound = sound
         self.player = player
         // The core holds this retain until it reports DISCONNECTED.
         let ctx = Unmanaged.passRetained(self).toOpaque()
-        handle = mrc_connect(host, port, user, password, UInt16(width), UInt16(height), knownKey, { ctx, kind, a, _, msg in
+        handle = mrc_connect(hosts.joined(separator: " "), port, user, password, UInt16(width), UInt16(height), knownKey, { ctx, kind, a, b, msg in
             let me = Unmanaged<RdpSession>.fromOpaque(ctx!)
             let session = me.takeUnretainedValue()
             if kind == Int32(MRC_EVENT_AUDIO) {
-                if session.sound, let msg { session.player.play(Data(bytes: msg, count: Int(a))) }
+                if session.sound, let msg { session.player.play(Data(bytes: msg, count: Int(a)), aac: b == 1) }
                 return
             }
             if kind == Int32(MRC_EVENT_CLIPBOARD) {
@@ -40,11 +50,20 @@ final class RdpSession {
                 DispatchQueue.main.async { session.onClipboard?(text) }
                 return
             }
+            if kind == Int32(MRC_EVENT_IMAGE) {
+                guard let msg else { return }
+                let bmp = Data(bytes: msg, count: Int(a))
+                DispatchQueue.main.async { session.onImage?(bmp) }
+                return
+            }
             let text = msg.map { String(cString: $0) } ?? ""
             DispatchQueue.main.async {
                 switch Int(kind) {
                 case Int(MRC_EVENT_CONNECTED): session.onConnected?(text)
                 case Int(MRC_EVENT_FRAME): session.frameReady()
+                case Int(MRC_EVENT_OFFER):
+                    session.onOffer?(a == 0 ? nil : a == 1 ? .image : .files(count: Int(a) - 1, kilobytes: Int(b)))
+                case Int(MRC_EVENT_FILES): session.onTransfer?(b == 0 ? .percent(Int(a)) : b == 1 ? .done : .failed)
                 default:
                     session.close() // frees the core session if the server ended it
                     if a == 2 { session.onKeyChanged?(text) } else { session.onDisconnected?(text, a == 1) }
@@ -94,6 +113,11 @@ final class RdpSession {
     }
     func key(_ scancode: UInt16, down: Bool) { if let handle { mrc_key(handle, scancode, down) } }
     func unicode(_ scalar: UnicodeScalar, down: Bool) { if let handle { mrc_unicode(handle, scalar.value, down) } }
+
+    /// Get what the Mac offered; files go into `folder`.
+    func fetch(into folder: URL) { if let handle { mrc_fetch(handle, folder.path) } }
+    /// Put the files in `folder` on the Mac's clipboard. They must stay there.
+    func send(filesIn folder: URL) { if let handle { mrc_send_files(handle, folder.path) } }
 
     func close() {
         if let handle { mrc_close(handle) }

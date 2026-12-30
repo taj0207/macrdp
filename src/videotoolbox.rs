@@ -102,7 +102,9 @@ fn keyframe_due(frames_since_keyframe: u32, interval: u32) -> bool {
 }
 
 impl Encoder {
-    /// Create a new H.264 encoder. `bitrate_bps` is the target average
+    /// Create a new H.264 encoder, or with `hevc` an H.265 one (H.264 if this
+    /// Mac can't; the decoder tells them apart by the parameter sets).
+    /// `bitrate_bps` is the target average
     /// bitrate; `fps` sets the frame-duration hint used by VT's rate
     /// controller. The first encoded frame will always be a keyframe.
     pub fn new(
@@ -111,6 +113,7 @@ impl Encoder {
         fps: u32,
         bitrate_bps: u32,
         keyframe_secs: f32,
+        hevc: bool,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<EncodedFrame>();
         // The callback receives the raw `*mut Sender` and clones it per
@@ -129,8 +132,24 @@ impl Encoder {
         // Keyframe interval is a frame count; derive it from the requested
         // seconds and the frame rate. At least 1 (every frame an IDR).
         let keyframe_frames = (f64::from(fps) * f64::from(keyframe_secs)).round().max(1.0) as u32;
-        let session =
-            ffi::create_session(width, height, bitrate_bps, VT_KEYFRAME_BACKSTOP, tx_ptr)?;
+        let create = |hevc| {
+            ffi::create_session(
+                width,
+                height,
+                bitrate_bps,
+                VT_KEYFRAME_BACKSTOP,
+                tx_ptr,
+                hevc,
+            )
+        };
+        let session = if hevc {
+            create(true).or_else(|e| {
+                tracing::warn!("no H.265 encoder ({e:#}); using H.264");
+                create(false)
+            })?
+        } else {
+            create(false)?
+        };
         Ok(Self {
             inner: session,
             rx: Some(rx),
@@ -355,6 +374,7 @@ mod ffi {
     pub(super) const K_CV_PIXEL_FORMAT_TYPE_420F: OSType = 0x3432_3066; // '420f'
                                                                         // 'a' 'v' 'c' '1' = 0x61 0x76 0x63 0x31
     pub(super) const K_CM_VIDEO_CODEC_TYPE_H264: OSType = 0x6176_6331; // 'avc1'
+    pub(super) const K_CM_VIDEO_CODEC_TYPE_HEVC: OSType = 0x6876_6331; // 'hvc1'
 
     #[repr(C)]
     #[derive(Copy, Clone, Debug)]
@@ -416,6 +436,7 @@ mod ffi {
         pub(super) static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
         pub(super) static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
         pub(super) static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
+        pub(super) static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
         pub(super) static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
         // Color-space signaling so the encoded SPS VUI describes its color
         // space explicitly instead of leaving the decoder to guess (which is
@@ -504,6 +525,16 @@ mod ffi {
             nal_unit_header_length_out: *mut i32,
         ) -> OSStatus;
 
+        pub(super) fn CMFormatDescriptionGetMediaSubType(fmt: CMFormatDescriptionRef) -> OSType;
+        pub(super) fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+            fmt: CMFormatDescriptionRef,
+            param_set_index: usize,
+            param_set_pointer_out: *mut *const u8,
+            param_set_size_out: *mut usize,
+            param_set_count_out: *mut usize,
+            nal_unit_header_length_out: *mut i32,
+        ) -> OSStatus;
+
         // CFArray (used to test the "NotSync" keyframe attachment).
         pub(super) fn CFArrayGetCount(arr: CFArrayRef) -> isize;
         pub(super) fn CFArrayGetValueAtIndex(arr: CFArrayRef, idx: isize) -> CFTypeRef;
@@ -576,6 +607,7 @@ mod ffi {
         bitrate_bps: u32,
         keyframe_frames: u32,
         tx_ctx: *mut c_void,
+        hevc: bool,
     ) -> Result<SessionGuard> {
         let mut session: VTCompressionSessionRef = ptr::null();
         let status = unsafe {
@@ -583,7 +615,11 @@ mod ffi {
                 ptr::null(),
                 i32::from(width),
                 i32::from(height),
-                K_CM_VIDEO_CODEC_TYPE_H264,
+                if hevc {
+                    K_CM_VIDEO_CODEC_TYPE_HEVC
+                } else {
+                    K_CM_VIDEO_CODEC_TYPE_H264
+                },
                 ptr::null(),
                 ptr::null(),
                 ptr::null(),
@@ -621,7 +657,11 @@ mod ffi {
             set_string(
                 session,
                 kVTCompressionPropertyKey_ProfileLevel,
-                kVTProfileLevel_H264_Baseline_AutoLevel,
+                if hevc {
+                    kVTProfileLevel_HEVC_Main_AutoLevel
+                } else {
+                    kVTProfileLevel_H264_Baseline_AutoLevel
+                },
             )?;
             // Tag the bitstream's color space explicitly (BT.709). Without this
             // VideoToolbox leaves the SPS VUI under-specified and each decoder
@@ -1471,7 +1511,13 @@ mod ffi {
         if is_keyframe {
             let fmt = CMSampleBufferGetFormatDescription(sbuf);
             if !fmt.is_null() {
-                // Index 0 = SPS, 1 = PPS for H.264 (per Apple). We pull
+                let hevc = CMFormatDescriptionGetMediaSubType(fmt) == K_CM_VIDEO_CODEC_TYPE_HEVC;
+                let parameter_set = if hevc {
+                    CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+                } else {
+                    CMVideoFormatDescriptionGetH264ParameterSetAtIndex
+                };
+                // Index 0 = SPS, 1 = PPS for H.264 (per Apple); VPS, SPS, PPS for H.265. We pull
                 // until we run out, so the code still works if a future
                 // SDK exposes more (e.g. SPS-Ext).
                 let mut index = 0usize;
@@ -1479,7 +1525,7 @@ mod ffi {
                     let mut ptr_out: *const u8 = ptr::null();
                     let mut size_out: usize = 0;
                     let mut count_out: usize = 0;
-                    let st = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                    let st = parameter_set(
                         fmt,
                         index,
                         &mut ptr_out,
@@ -1493,7 +1539,11 @@ mod ffi {
                     let slice = std::slice::from_raw_parts(ptr_out, size_out);
                     // Windows 10 mstsc shows a black screen unless the SPS
                     // states the decode buffering (see h264_sps.rs).
-                    parameter_sets.push(crate::h264_sps::fix_parameter_set(slice));
+                    parameter_sets.push(if hevc {
+                        slice.to_vec()
+                    } else {
+                        crate::h264_sps::fix_parameter_set(slice)
+                    });
                     index += 1;
                     if count_out > 0 && index >= count_out {
                         break;
@@ -1854,12 +1904,12 @@ mod tests {
         // Warm up VT (first session boot is expensive; we don't want it skewing
         // the baseline).
         {
-            let mut warm = Encoder::new(W, H, FPS, BITRATE_BPS, KEYFRAME_S).unwrap();
+            let mut warm = Encoder::new(W, H, FPS, BITRATE_BPS, KEYFRAME_S, false).unwrap();
             drive_one(&mut warm);
         }
 
         // Baseline: single session, N frames.
-        let mut e1 = Encoder::new(W, H, FPS, BITRATE_BPS, KEYFRAME_S).unwrap();
+        let mut e1 = Encoder::new(W, H, FPS, BITRATE_BPS, KEYFRAME_S, false).unwrap();
         let t = Instant::now();
         drive_one(&mut e1);
         let t_single = t.elapsed();
@@ -1867,8 +1917,8 @@ mod tests {
         // Dual: two sessions, N frames each, submissions interleaved, then both
         // flushed. If VT parallelizes, e_b's frames overlap with e_a's flush
         // wait and the second flush returns nearly instantly.
-        let mut e_a = Encoder::new(W, H, FPS, BITRATE_BPS, KEYFRAME_S).unwrap();
-        let mut e_b = Encoder::new(W, H, FPS, BITRATE_BPS, KEYFRAME_S).unwrap();
+        let mut e_a = Encoder::new(W, H, FPS, BITRATE_BPS, KEYFRAME_S, false).unwrap();
+        let mut e_b = Encoder::new(W, H, FPS, BITRATE_BPS, KEYFRAME_S, false).unwrap();
         let t = Instant::now();
         for i in 0..N_FRAMES {
             e_a.encode_bgra(black_box(&frame), stride, i == 0).unwrap();
@@ -1969,7 +2019,7 @@ mod tests {
             px[3] = 0xff; // A
         }
 
-        let mut enc = Encoder::new(w, h, 30, 4_000_000, 5.0)?;
+        let mut enc = Encoder::new(w, h, 30, 4_000_000, 5.0, false)?;
         enc.encode_bgra(&frame, stride, false)?;
         let frames = enc.flush()?;
         assert!(!frames.is_empty(), "expected at least one encoded frame");
@@ -1983,6 +2033,30 @@ mod tests {
             !first.parameter_sets.is_empty(),
             "keyframe should carry SPS/PPS parameter sets"
         );
+        Ok(())
+    }
+
+    /// Also the source of `ios/core/tests/hevc.bin`, which the app's decoder is
+    /// tested on: `HEVC_FIXTURE=<file>` writes it again.
+    #[test]
+    fn encodes_h265() -> Result<()> {
+        let frame = [0x33, 0x77, 0xcc, 0xff].repeat(320 * 240);
+        let mut enc = Encoder::new(320, 240, 30, 4_000_000, 5.0, true)?;
+        enc.encode_bgra(&frame, 320 * 4, false)?;
+        enc.encode_bgra(&frame, 320 * 4, false)?;
+        let frames = enc.flush()?;
+        assert_eq!(frames.len(), 2);
+        let kinds: Vec<u8> = frames[0].parameter_sets.iter().map(|p| p[0] >> 1).collect();
+        assert_eq!(kinds, [32, 33, 34], "VPS, SPS, PPS");
+        if let Ok(path) = std::env::var("HEVC_FIXTURE") {
+            let mut out = Vec::new();
+            for f in &frames {
+                let unit = crate::h264::avcc_to_annex_b(&f.data, &f.parameter_sets, f.is_keyframe);
+                out.extend((unit.len() as u32).to_be_bytes());
+                out.extend(unit);
+            }
+            std::fs::write(path, out)?;
+        }
         Ok(())
     }
 
@@ -2027,7 +2101,7 @@ mod tests {
     /// the interval stops them and restoring it brings them back at once.
     #[test]
     fn the_keyframe_interval_can_be_changed_mid_session() -> Result<()> {
-        let mut enc = Encoder::new(320, 240, 30, 2_000_000, 0.2)?; // 6 frames
+        let mut enc = Encoder::new(320, 240, 30, 2_000_000, 0.2, false)?; // 6 frames
         assert_eq!(keyframe_positions(&mut enc, 0, 18)?, vec![0, 6, 12]);
 
         enc.set_keyframe_interval(36_000); // the backoff's stretch
@@ -2155,7 +2229,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let (wu, hu) = (usize::from(w), usize::from(h));
         let stride = wu * 4;
-        let mut enc = Encoder::new(w, h, 60, bitrate, 2.0)?;
+        let mut enc = Encoder::new(w, h, 60, bitrate, 2.0, false)?;
         let rx = enc.take_receiver().expect("receiver");
         let mut frame = tex.px[..stride * hu].to_vec();
         let (mut submitted, mut received, mut skipped, mut bytes) = (0i64, 0u32, 0u32, 0u64);

@@ -231,6 +231,9 @@ struct ConnectionContext {
     /// AVC420 to a client that can't decode it (which it rejects with
     /// ERROR_NOT_SUPPORTED and a dead graphics channel).
     client_supports_avc: bool,
+    /// The client is macrdp's own phone app and takes H.265 in place of H.264
+    /// in the AVC420 payload ([`caps_indicate_hevc`]).
+    client_supports_hevc: bool,
     /// The client advertised an EGFX capability set newer than Windows App for
     /// macOS does, so its zero decode+render time doesn't mean "not presenting"
     /// and blank recovery stays off for this connection ([`advertises_egfx_beyond_mac_client`]).
@@ -2656,13 +2659,14 @@ impl Gfx {
                 > lag_limit;
         let target_bps = ctx.adaptive_target_bps;
         let keyframe_frames = ctx.keyframe_frames_target;
+        let hevc = ctx.client_supports_hevc;
         let Some(extra) = ctx.extras.get_mut(index) else {
             return Ok(false);
         };
         if extra.encoder.is_none() {
             let (w, h) = extra.dims;
             let bps = share_bps(target_bps, extra.share);
-            let mut encoder = Encoder::new(w, h, self.fps, bps, self.keyframe_secs)?;
+            let mut encoder = Encoder::new(w, h, self.fps, bps, self.keyframe_secs, hevc)?;
             let rx = encoder
                 .take_receiver()
                 .ok_or_else(|| anyhow!("EGFX: encoder receiver already taken"))?;
@@ -4109,6 +4113,7 @@ impl Gfx {
                 self.fps,
                 share_bps(ctx.adaptive_target_bps, ctx.primary_share),
                 self.keyframe_secs,
+                ctx.client_supports_hevc,
             )?;
             // Hand VT's output channel to a dedicated ship thread (push model),
             // so encoded frames are sent the instant they're ready, off the
@@ -4724,6 +4729,7 @@ impl Gfx {
             epoch: Instant::now(),
             need_keyframe: true,
             client_supports_avc: false,
+            client_supports_hevc: false,
             newer_egfx_client: false,
             egfx_up_to_v10_6: false,
             egfx_declined: egfx_declined.clone(),
@@ -4832,6 +4838,18 @@ fn caps_indicate_avc(caps: &[CapabilitySet]) -> bool {
     })
 }
 
+/// A private flag in the V10.7 capability set, sent only by macrdp's phone app
+/// (`HEVC` in `ios/core/src/lib.rs`): it also decodes H.265 in the AVC420 payload.
+/// RDP has no codec id for H.265; no other client sets this bit, so they stay on H.264.
+const HEVC_CAPABILITY: u32 = 0x4856_0000; // "HV"
+
+fn caps_indicate_hevc(caps: &[CapabilitySet]) -> bool {
+    caps.iter().any(|cap| {
+        matches!(cap, CapabilitySet::V10_7 { flags }
+            if flags.bits() & 0xFFFF_0000 == HEVC_CAPABILITY)
+    })
+}
+
 /// One log entry for a capability set that didn't parse: its version, the first
 /// four data bytes read as the flags word (every EGFX capset starts with one), and
 /// why it didn't parse. Never prints more than the flags word, so a long or
@@ -4877,6 +4895,7 @@ impl GraphicsPipelineHandler for GfxHandler {
             .filter_map(|raw| raw.parsed().ok().flatten())
             .collect();
         let supports_avc = caps_indicate_avc(&typed);
+        let supports_hevc = caps_indicate_hevc(&typed);
         // The sets that didn't parse, with their raw version and flags, so a
         // client whose AVC support hides in a set this build can't read shows
         // up in the log (#211).
@@ -4896,6 +4915,7 @@ impl GraphicsPipelineHandler for GfxHandler {
             count = pdu.0.len(),
             parsed_count = typed.len(),
             supports_avc,
+            supports_hevc,
             caps = ?typed,
             unparsed = ?unparsed,
             "EGFX: client advertised capabilities"
@@ -4905,6 +4925,7 @@ impl GraphicsPipelineHandler for GfxHandler {
         let egfx_up_to_v10_6 = advertises_egfx_up_to_v10_6(pdu.0.iter().map(|raw| raw.version.0));
         if let Some(ctx) = self.ctx.lock().unwrap().as_mut() {
             ctx.client_supports_avc = supports_avc;
+            ctx.client_supports_hevc = supports_hevc;
             ctx.newer_egfx_client = newer_egfx_client;
             ctx.egfx_up_to_v10_6 = egfx_up_to_v10_6;
         }
@@ -5201,7 +5222,11 @@ impl GraphicsPipelineHandler for StubHandler {
 /// Rewrite AVCC (4-byte length-prefixed NALs) to Annex-B (`00 00 00 01` start
 /// codes), prepending SPS/PPS on keyframes. Only used when `MACRDP_H264_ANNEXB`
 /// selects Annex-B framing.
-fn avcc_to_annex_b(avcc: &[u8], parameter_sets: &[Vec<u8>], is_keyframe: bool) -> Vec<u8> {
+pub(crate) fn avcc_to_annex_b(
+    avcc: &[u8],
+    parameter_sets: &[Vec<u8>],
+    is_keyframe: bool,
+) -> Vec<u8> {
     const START_CODE: [u8; 4] = [0, 0, 0, 1];
     let mut out = Vec::with_capacity(avcc.len() + 64);
 
@@ -5407,6 +5432,18 @@ mod tests {
             long,
             "version=0x000b0300 flags=0xaaaaaaaa len=4096 (unknown version)"
         );
+    }
+
+    #[test]
+    fn only_the_phone_apps_flag_selects_h265() {
+        let cap = |bits| CapabilitySet::V10_7 {
+            flags: CapabilitiesV107Flags::from_bits_retain(bits),
+        };
+        assert!(caps_indicate_hevc(&[cap(HEVC_CAPABILITY | 0x02)]));
+        assert!(caps_indicate_avc(&[cap(HEVC_CAPABILITY | 0x02)]));
+        for other in [0x02, 0x82, 0xE2, u32::MAX] {
+            assert!(!caps_indicate_hevc(&[cap(other)]));
+        }
     }
 
     fn recovery_params() -> RecoveryParams {
@@ -8586,7 +8623,7 @@ mod tests {
             ctx.client_supports_avc = true;
             ctx.surface_id = Some(1);
             ctx.dims = (w, h);
-            ctx.encoder = Some(Encoder::new(w, h, 30, 1_000_000, 2.0).unwrap());
+            ctx.encoder = Some(Encoder::new(w, h, 30, 1_000_000, 2.0, false).unwrap());
             // A blank client: acks flow, every QoE report is zero, past the
             // wall-clock wait.
             ctx.egfx_acks_seen = true;

@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -27,6 +28,14 @@ final class AppModel: ObservableObject {
         }
     }
     @Published var mode = TouchMode.trackpad { didSet { surface.mode = mode } }
+    /// An image or files copied on the Mac, for the user to fetch.
+    @Published private(set) var offer: RdpSession.Offer?
+    /// Percent of the files that are here, while they are coming.
+    @Published private(set) var transfer: Int?
+    /// Files that have arrived, for the share sheet.
+    @Published var received: Received?
+    /// A short message over the Mac's screen.
+    @Published private(set) var notice: String?
     let surface = RemoteSurface()
     private let player = SoundPlayer()
     private var session: RdpSession?
@@ -34,6 +43,7 @@ final class AppModel: ObservableObject {
     private var retryUntil = Date.distantPast
 
     init() {
+        Folders.clear()
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             self?.becameActive()
         }
@@ -55,6 +65,7 @@ final class AppModel: ObservableObject {
         let gone = offsets.map { macs[$0] }
         macs.remove(atOffsets: offsets)
         gone.forEach(forgetPassword)
+        gone.forEach(KnownMacs.forget)
     }
 
     private func forgetPassword(of mac: Mac) {
@@ -78,7 +89,7 @@ final class AppModel: ObservableObject {
             w = min(Int(max(b.width, b.height) * 1.5) & ~1, 2560)
             h = min(Int(min(b.width, b.height) * 1.5) & ~1, 1600)
         }
-        let s = RdpSession(host: mac.host.trimmingCharacters(in: .whitespaces), port: UInt16(mac.port) ?? 3389,
+        let s = RdpSession(hosts: mac.hosts, port: UInt16(mac.port) ?? 3389,
                            user: mac.user, password: password, width: w, height: h, knownKey: KnownMacs.key(for: mac),
                            sound: sound, player: player)
         s.onConnected = { [weak self] key in
@@ -89,6 +100,33 @@ final class AppModel: ObservableObject {
         s.onClipboard = { text in
             // localOnly: Universal Clipboard would send it straight back to the Mac.
             UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: text]], options: [.localOnly: true])
+        }
+        s.onOffer = { [weak self] offer in
+            guard let self, self.session === s else { return }
+            if self.offer == .image { self.transfer = nil } // an image still not here won't come any more
+            self.offer = offer
+        }
+        s.onImage = { [weak self] bmp in
+            guard let self, self.session === s else { return }
+            self.transfer = nil
+            DispatchQueue.global(qos: .userInitiated).async {
+                let png = UIImage(data: bmp)?.pngData()
+                DispatchQueue.main.async {
+                    guard let png else { return self.show("The image could not be read.") }
+                    UIPasteboard.general.setItems([[UTType.png.identifier: png]], options: [.localOnly: true])
+                    self.show("The image is ready to paste on this device.")
+                }
+            }
+        }
+        s.onTransfer = { [weak self] t in
+            guard let self, self.session === s else { return }
+            if case .percent(let n) = t {
+                self.transfer = n
+                return
+            }
+            self.transfer = nil
+            let files = Folders.contents(self.incoming)
+            if case .done = t, !files.isEmpty { self.received = Received(files: files) } else { self.show("The Mac did not send it. Copy it again.") }
         }
         s.onFrame = { [weak self] in self?.surface.render() }
         s.onDisconnected = { [weak self] reason, linkBroke in
@@ -113,6 +151,8 @@ final class AppModel: ObservableObject {
     }
 
     private func ended() {
+        offer = nil
+        transfer = nil
         session?.sound = false // pieces still on their way would start the player again
         session = nil
         surface.session = nil
@@ -145,6 +185,39 @@ final class AppModel: ObservableObject {
         let old = session
         ended()
         old?.close()
+        Folders.clear()
+    }
+
+    private var incoming = Folders.root
+
+    func fetch() {
+        guard offer != nil, transfer == nil, let session, let folder = Folders.new() else { return }
+        incoming = folder
+        transfer = 0
+        session.fetch(into: folder)
+    }
+
+    /// Copies what `pick` puts into the folder it is given to the Mac's clipboard.
+    func send(_ pick: @escaping (URL) async throws -> Void) {
+        guard let session, let folder = Folders.new() else { return }
+        show("Preparing…")
+        Task { @MainActor in
+            do {
+                try await pick(folder)
+                guard self.session === session, !Folders.contents(folder).isEmpty else { return show("Nothing to send.") }
+                session.send(filesIn: folder)
+                show("Ready: paste on the Mac with ⌘V.")
+            } catch {
+                show(error.localizedDescription)
+            }
+        }
+    }
+
+    private func show(_ text: String) {
+        notice = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if self?.notice == text { self?.notice = nil }
+        }
     }
 }
 
@@ -162,8 +235,8 @@ struct RootView: View {
                     // Test hook: SIMCTL_CHILD_MRC_HOST / _USER / _PASSWORD connect at launch.
                     let env = ProcessInfo.processInfo.environment
                     if let host = env["MRC_HOST"], let user = env["MRC_USER"], let pw = env["MRC_PASSWORD"], model.phase == .list {
-                        let mac = Mac(host: host, port: env["MRC_PORT"] ?? "3389", user: user)
-                        KnownMacs.set(nil, for: mac) // each test run is a first connection
+                        let mac = Mac(host: host, host2: env["MRC_HOST2"], port: env["MRC_PORT"] ?? "3389", user: user)
+                        KnownMacs.forget(mac) // each test run is a first connection
                         model.connect(mac, password: pw)
                     }
                     #endif
@@ -175,6 +248,9 @@ struct RootView: View {
 struct RemoteScreen: View {
     @ObservedObject var model: AppModel
     @State private var showHelp = false
+    @State private var pickFiles = false
+    @State private var pickPhotos = false
+    @State private var photos: [PhotosPickerItem] = []
     @State private var padOffset = CGSize.zero
     @GestureState private var padDrag = CGSize.zero
 
@@ -195,6 +271,27 @@ struct RemoteScreen: View {
             }
         }
         .overlay(alignment: .bottomTrailing) { if model.phase == .connected { controlPad } }
+        .overlay(alignment: .top) {
+            if let notice = model.notice {
+                Text(notice).font(.footnote).padding(10).background(.regularMaterial, in: Capsule()).padding(.top, 8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .fileImporter(isPresented: $pickFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+            guard let files = try? result.get(), !files.isEmpty else { return }
+            model.send { folder in try await Folders.copy(files, to: folder) }
+        }
+        .photosPicker(isPresented: $pickPhotos, selection: $photos, preferredItemEncoding: .current)
+        .onChange(of: photos) { _, items in
+            guard !items.isEmpty else { return }
+            photos = []
+            model.send { folder in
+                for item in items {
+                    if let photo = try await item.loadTransferable(type: PickedPhoto.self) { try await Folders.copy([photo.file], to: folder) }
+                }
+            }
+        }
+        .sheet(item: $model.received) { ShareSheet(files: $0.files).presentationDetents([.medium, .large]) }
         .preferredColorScheme(.dark)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
@@ -205,6 +302,13 @@ struct RemoteScreen: View {
     /// Two thumb-reach buttons; drag them anywhere when they cover something.
     private var controlPad: some View {
         VStack(spacing: 10) {
+            if let percent = model.transfer {
+                Text("\(percent)%").font(.footnote.monospacedDigit()).frame(width: 44, height: 44)
+            } else if let offer = model.offer {
+                Button { model.fetch() } label: { padIcon("square.and.arrow.down") }
+                    .accessibilityLabel(offer == .image ? "Get Copied Image" : "Get Copied Files")
+                    .accessibilityIdentifier("fetch")
+            }
             Button { model.surface.showKeyboard(!model.surface.keyboardShown) } label: { padIcon("keyboard") }
                 .accessibilityIdentifier("keyboard")
             Menu {
@@ -215,6 +319,20 @@ struct RemoteScreen: View {
                     Button("Type Phone Clipboard", systemImage: "doc.on.clipboard") {
                         if let text = UIPasteboard.general.string { model.surface.type(text) }
                     }
+                }
+                if let offer = model.offer, model.transfer == nil {
+                    Section("Copied on the Mac") {
+                        switch offer {
+                        case .image: Button("Get Image", systemImage: "photo") { model.fetch() }
+                        case .files(let count, let kb):
+                            Button("Get \(count) Files (\(ByteCountFormatter.string(fromByteCount: Int64(kb) * 1000, countStyle: .file)))",
+                                   systemImage: "doc") { model.fetch() }
+                        }
+                    }
+                }
+                Section("Send to the Mac") {
+                    Button("Photos…", systemImage: "photo.on.rectangle") { pickPhotos = true }
+                    Button("Files…", systemImage: "folder") { pickFiles = true }
                 }
                 Section {
                     Toggle("Sound", systemImage: "speaker.wave.2", isOn: $model.sound)
@@ -273,6 +391,8 @@ struct HelpSheet: View {
                 }
                 Section("Clipboard") {
                     Label("Text you copy on the Mac can be pasted on this device", systemImage: "doc.on.clipboard")
+                    Label("After copying an image or files on the Mac, tap the arrow button to get them", systemImage: "square.and.arrow.down")
+                    Label("Send photos or files from the menu, then paste on the Mac with ⌘V", systemImage: "folder")
                 }
                 Section("Keyboard") {
                     Label("⌘ ⌥ ⌃ ⇧ stay on for the next key", systemImage: "command")

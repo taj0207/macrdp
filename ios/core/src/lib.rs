@@ -26,6 +26,7 @@ use ironrdp::pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::pdu::{CapabilitiesV8Flags, CapabilitiesV81Flags, CapabilitiesV107Flags, CapabilitySet};
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 mod vt;
@@ -219,7 +220,19 @@ impl Drop for Session {
 
 struct ResetHandler(Arc<Mutex<Frame>>);
 
+/// Tells macrdp this app also takes H.265 in place of H.264 (`HEVC_CAPABILITY`
+/// in its `src/h264.rs`). Other servers ignore flags they don't know.
+const HEVC: u32 = 0x4856_0000;
+
 impl GraphicsPipelineHandler for ResetHandler {
+    fn capabilities(&self) -> Vec<CapabilitySet> {
+        vec![
+            CapabilitySet::V10_7 { flags: CapabilitiesV107Flags::SMALL_CACHE | CapabilitiesV107Flags::from_bits_retain(HEVC) },
+            CapabilitySet::V8_1 { flags: CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE },
+            CapabilitySet::V8 { flags: CapabilitiesV8Flags::SMALL_CACHE },
+        ]
+    }
+
     fn on_reset_graphics(&mut self, width: u32, height: u32) {
         self.0.lock().unwrap().resize(width as u16, height as u16);
     }
@@ -282,6 +295,9 @@ type Tls = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
 /// Wait this long for an address before trying the next one as well.
 const HEAD_START: Duration = Duration::from_millis(400);
 
+/// Once an address turned out to be another computer, wait this long for the others.
+const LAST_CHANCE: Duration = Duration::from_secs(2);
+
 /// Connect to the first address where `check` succeeds, preferring earlier ones.
 fn dial<T>(hosts: &[String], port: u16, mut check: impl FnMut(&str, TcpStream) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let (tx, rx) = channel();
@@ -303,13 +319,23 @@ fn dial<T>(hosts: &[String], port: u16, mut check: impl FnMut(&str, TcpStream) -
         } else if waiting == 0 {
             return Err(error.unwrap_or_else(|| anyhow::anyhow!("no address")));
         }
-        let answer = if rest.len() > 0 { rx.recv_timeout(HEAD_START).ok() } else { rx.recv().ok() };
+        // Another computer at one of the addresses matters more than one that doesn't answer.
+        let wrong_key = error.as_ref().is_some_and(|e: &anyhow::Error| e.is::<WrongKey>());
+        let answer = if rest.len() > 0 {
+            rx.recv_timeout(HEAD_START).ok()
+        } else if wrong_key {
+            match rx.recv_timeout(LAST_CHANCE) {
+                Ok(answer) => Some(answer),
+                Err(_) => return Err(error.expect("just checked")),
+            }
+        } else {
+            rx.recv().ok()
+        };
         let Some((host, tcp)) = answer else { continue };
         waiting -= 1;
         match tcp.and_then(|tcp| check(&host, tcp)) {
             Ok(found) => return Ok(found),
-            // Another computer at one of the addresses matters more than one that doesn't answer.
-            Err(e) if error.as_ref().is_some_and(|e: &anyhow::Error| e.is::<WrongKey>()) => tracing::info!("{host}: {e:#}"),
+            Err(e) if wrong_key => tracing::info!("{host}: {e:#}"),
             Err(e) => error = Some(e),
         }
     }
@@ -796,6 +822,10 @@ mod tests {
         let none = |h: &str, _| -> anyhow::Result<()> { if h == b { Err(anyhow::anyhow!("no")) } else { Err(WrongKey("x".into()).into()) } };
         assert!(dial(&hosts, port, none).unwrap_err().is::<WrongKey>());
         assert!(dial(&[], port, none).is_err());
+        // Nor does an address that never answers hold that report up.
+        let begun = std::time::Instant::now();
+        assert!(dial(&["192.0.2.1".to_owned(), a.clone()], port, none).unwrap_err().is::<WrongKey>());
+        assert!(begun.elapsed() < Duration::from_secs(4));
     }
 
     #[test]

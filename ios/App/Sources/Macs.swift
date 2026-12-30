@@ -6,6 +6,7 @@ struct Mac: Codable, Equatable, Identifiable {
     var id = UUID()
     var name = ""
     var host = ""
+    var host2: String? // the same Mac from elsewhere; optional because older versions didn't store it
     var port = "3389"
     var user = ""
     var screen = Screen.mirror
@@ -13,6 +14,7 @@ struct Mac: Codable, Equatable, Identifiable {
     enum Screen: String, Codable { case mirror, phone }
 
     var title: String { name.isEmpty ? host : name }
+    var hosts: [String] { [host, host2 ?? ""].map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty } }
 }
 
 enum MacStore {
@@ -34,11 +36,18 @@ enum MacStore {
     }
 }
 
-/// The key fingerprint each address showed at its first successful login.
+/// The key fingerprint each Mac showed at its first successful login.
 enum KnownMacs {
-    private static func name(_ m: Mac) -> String { "key \(m.host.trimmingCharacters(in: .whitespaces).lowercased()):\(m.port)" }
-    static func key(for m: Mac) -> String? { UserDefaults.standard.string(forKey: name(m)) }
-    static func set(_ key: String?, for m: Mac) { UserDefaults.standard.set(key, forKey: name(m)) }
+    private static func name(_ m: Mac) -> String { "key \(m.id)" }
+    /// Earlier versions of the app remembered it per address.
+    private static func oldName(_ m: Mac) -> String { "key \(m.host.trimmingCharacters(in: .whitespaces).lowercased()):\(m.port)" }
+    static func key(for m: Mac) -> String? {
+        UserDefaults.standard.string(forKey: name(m)) ?? UserDefaults.standard.string(forKey: oldName(m))
+    }
+    static func set(_ key: String, for m: Mac) { UserDefaults.standard.set(key, forKey: name(m)) }
+    static func forget(_ m: Mac) {
+        for n in [name(m), oldName(m)] { UserDefaults.standard.removeObject(forKey: n) }
+    }
 }
 
 /// Passwords live in the iOS Keychain, one per user@host.
@@ -135,7 +144,7 @@ struct MacList: View {
             } header: {
                 Text("This may not be your Mac")
             } footer: {
-                Text("The computer at \(mac.host) is not the one you connected to before, so your password was not sent. Trust it only if you know why it changed, for example macrdp was reinstalled from scratch or this address now belongs to another Mac of yours.")
+                Text("The computer at \(mac.hosts.joined(separator: " or ")) is not the one you connected to before, so your password was not sent. Trust it only if you know why it changed, for example macrdp was reinstalled from scratch or this address now belongs to another Mac of yours.")
             }
         default:
             EmptyView()
@@ -152,11 +161,17 @@ struct MacEditor: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Mac") {
+                Section {
                     TextField("Name (optional)", text: $mac.name)
                     TextField("Address (192.168.1.10 or 100.x.x.x)", text: $mac.host)
                         .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField("Second address (optional)", text: Binding(get: { mac.host2 ?? "" }, set: { mac.host2 = $0 }))
+                        .keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled()
                     TextField("Port", text: $mac.port).keyboardType(.numberPad)
+                } header: {
+                    Text("Mac")
+                } footer: {
+                    Text("With two addresses, such as the one at home and the Tailscale one, the app uses whichever answers.")
                 }
                 Section("Mac account") {
                     TextField("User name", text: $mac.user)
