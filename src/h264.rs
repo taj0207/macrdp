@@ -2574,7 +2574,6 @@ impl Gfx {
                 ctx.need_keyframe = true;
             }
         }
-        info!("manual A/V resync (Ctrl+Alt+Shift+R): forcing an IDR keyframe");
     }
 
     /// Heavier manual-resync escalation: request the same bare core

@@ -319,23 +319,15 @@ fn boost_audio_qos() {
     }
 }
 
+/// The content filter for the display as it is now; a filter made before a
+/// display change can no longer start a stream.
 #[cfg(target_os = "macos")]
-#[allow(clippy::too_many_arguments)]
-async fn capture_loop(
-    sender: Sender,
-    audio_sender: AudioSender,
-    generation: Arc<AtomicU64>,
-    my_gen: u64,
-    display_suppressed: Option<Arc<AtomicBool>>,
-    mute_on_minimize: bool,
-    use_aac: bool,
-    aac_bitrate: u32,
+async fn display_filter(
     target_display_id: Option<u32>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<screencapturekit::prelude::SCContentFilter> {
     use anyhow::{anyhow, Context};
-    use rubato::Resampler;
-    use screencapturekit::async_api::{AsyncSCShareableContent, AsyncSCStream};
-    use screencapturekit::prelude::{SCContentFilter, SCStreamConfiguration, SCStreamOutputType};
+    use screencapturekit::async_api::AsyncSCShareableContent;
+    use screencapturekit::prelude::SCContentFilter;
 
     let content = AsyncSCShareableContent::get()
         .await
@@ -368,10 +360,28 @@ async fn capture_loop(
         "audio: SCStream content filter bound to display"
     );
 
-    let filter = SCContentFilter::create()
+    Ok(SCContentFilter::create()
         .with_display(display)
         .with_excluding_windows(&[])
-        .build();
+        .build())
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+async fn capture_loop(
+    sender: Sender,
+    audio_sender: AudioSender,
+    generation: Arc<AtomicU64>,
+    my_gen: u64,
+    display_suppressed: Option<Arc<AtomicBool>>,
+    mute_on_minimize: bool,
+    use_aac: bool,
+    aac_bitrate: u32,
+    target_display_id: Option<u32>,
+) -> anyhow::Result<()> {
+    use anyhow::{anyhow, Context};
+    use rubato::Resampler;
+    use screencapturekit::prelude::{SCStreamConfiguration, SCStreamOutputType};
 
     let config = SCStreamConfiguration::new()
         .with_captures_audio(true)
@@ -495,18 +505,27 @@ async fn capture_loop(
         // (Re)build the audio SCStream. On a start_capture error, back off and
         // retry rather than ending the loop — a transient failure mid-session
         // must not silence the rest of the connection.
-        let stream = AsyncSCStream::new(&filter, &config, 2, SCStreamOutputType::Audio);
-        if let Err(e) = stream.start_capture() {
-            consecutive_failures = consecutive_failures.saturating_add(1);
-            let backoff = backoff_ms(consecutive_failures);
-            warn!(
-                attempt = consecutive_failures,
-                backoff_ms = backoff,
-                "audio start_capture failed; retrying: {e:?}"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
-            continue 'reconnect;
-        }
+        let started = match display_filter(target_display_id).await {
+            Ok(filter) => {
+                crate::sck_stream::SckStream::start(&filter, &config, 2, SCStreamOutputType::Audio)
+                    .map_err(|e| anyhow!("{e:?}"))
+            }
+            Err(e) => Err(e),
+        };
+        let stream = match started {
+            Ok(stream) => stream,
+            Err(e) => {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                let backoff = backoff_ms(consecutive_failures);
+                warn!(
+                    attempt = consecutive_failures,
+                    backoff_ms = backoff,
+                    "audio start_capture failed; retrying: {e:#}"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(backoff)).await;
+                continue 'reconnect;
+            }
+        };
         debug!(my_gen, "audio capture started");
         // A fresh format line per (re)start doubles as a "stream healthy again"
         // marker in the log.

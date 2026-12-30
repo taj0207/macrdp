@@ -904,8 +904,9 @@ fn split_strips(x: u16, y: u16, w: u16, h: u16) -> Vec<(u16, u16, u16, u16)> {
 mod macos {
     use super::*;
 
+    use crate::sck_stream::SckStream;
     use anyhow::{anyhow, Context};
-    use screencapturekit::async_api::{AsyncSCShareableContent, AsyncSCStream};
+    use screencapturekit::async_api::AsyncSCShareableContent;
     use screencapturekit::cv::CVPixelBufferLockFlags;
     use screencapturekit::prelude::{
         PixelFormat as SckPixelFormat, SCContentFilter, SCStreamConfiguration, SCStreamOutputType,
@@ -917,8 +918,20 @@ mod macos {
     /// tens of ms and are filtered out. 1 second is comfortably between.
     const SUPPRESS_DEBOUNCE: Duration = Duration::from_secs(1);
 
+    /// What to capture, kept so a stream macOS stopped can be opened again.
+    struct CaptureTarget {
+        width: u16,
+        height: u16,
+        fps: u32,
+        display_id: Option<u32>,
+        auto_size: bool,
+        stretch: bool,
+        desktop_size: SharedDesktopSize,
+    }
+
     pub struct ScreenCaptureUpdates {
-        stream: AsyncSCStream,
+        stream: SckStream,
+        target: CaptureTarget,
         pending: std::collections::VecDeque<DisplayUpdate>,
         // Force a full-frame seed on the first sample so the client's
         // bitmap cache starts in a known-good state; SCK's dirty rects
@@ -1039,33 +1052,17 @@ mod macos {
         suppress_next_adopt: Arc<AtomicBool>,
     }
 
-    impl ScreenCaptureUpdates {
-        #[allow(clippy::too_many_arguments)]
-        pub async fn start(
-            width: u16,
-            height: u16,
-            fps: u32,
-            target_display_id: Option<u32>,
-            screen_size_pts: (f64, f64),
-            cursor_scale_multiplier: f64,
-            warp_cursor_home: bool,
-            gfx: Option<crate::h264::Gfx>,
-            keyframe_on_change: KeyframeOnChange,
-            click_signal: Option<ClickSignal>,
-            flush_frames: u32,
-            display_suppressed: Option<Arc<AtomicBool>>,
-            auto_size: bool,
-            stretch: bool,
-            desktop_size: SharedDesktopSize,
-            pending_resize: PendingResize,
-            suppress_next_adopt: Arc<AtomicBool>,
-        ) -> Result<Self> {
+    impl CaptureTarget {
+        /// Start a stream on the target display as it is now. Also returns
+        /// whether every tick must send a full frame.
+        async fn open(&self) -> Result<(SckStream, bool)> {
+            let (width, height) = (self.width, self.height);
             let content = AsyncSCShareableContent::get()
                 .await
                 .map_err(|e| anyhow!("AsyncSCShareableContent::get failed (likely Screen Recording permission denied): {e:?}"))?;
 
             let displays = content.displays();
-            let display = match target_display_id {
+            let display = match self.display_id {
                 Some(id) => displays
                     .iter()
                     .find(|d| d.display_id() == id)
@@ -1117,10 +1114,10 @@ mod macos {
                 (native_w, native_h),
                 (backing_w, backing_h),
                 (width, height),
-                auto_size,
-                stretch,
+                self.auto_size,
+                self.stretch,
             );
-            desktop_size.set_letterbox(letterbox);
+            self.desktop_size.set_letterbox(letterbox);
             if force_full_frame {
                 tracing::warn!(
                     requested_w = width,
@@ -1145,7 +1142,7 @@ mod macos {
                 .with_width(u32::from(width))
                 .with_height(u32::from(height))
                 .with_pixel_format(SckPixelFormat::BGRA)
-                .with_fps(fps)
+                .with_fps(self.fps)
                 // Hide the macOS cursor in the captured framebuffer; we forward
                 // it separately as RGBAPointer so the client renders its own
                 // (real-shape) cursor without doubling up.
@@ -1169,10 +1166,85 @@ mod macos {
                 .with_scales_to_fit(true)
                 .with_preserves_aspect_ratio(letterbox);
 
-            let stream = AsyncSCStream::new(&filter, &config, 4, SCStreamOutputType::Screen);
-            stream
-                .start_capture()
+            let stream = SckStream::start(&filter, &config, 4, SCStreamOutputType::Screen)
                 .map_err(|e| anyhow!("SCStream::start_capture failed: {e:?}"))?;
+            tracing::debug!(
+                native_w,
+                native_h,
+                backing_w,
+                backing_h,
+                "capture stream opened"
+            );
+            Ok((stream, force_full_frame))
+        }
+    }
+
+    impl ScreenCaptureUpdates {
+        /// macOS stopped the stream. Keep trying until a display can be
+        /// captured again: with the lid closed there may be none for hours.
+        /// Returns `false` if the person at the Mac stopped it, which must end
+        /// the session instead of being overridden.
+        async fn reopen_stream(&mut self) -> bool {
+            if self.stream.stopped_by_user() {
+                tracing::warn!("screen capture was stopped by the user; ending the session");
+                return false;
+            }
+            let mut wait = Duration::from_millis(250);
+            loop {
+                tokio::time::sleep(wait).await;
+                match self.target.open().await {
+                    Ok((stream, force_full_frame)) => {
+                        self.stream = stream;
+                        self.force_full_frame = force_full_frame;
+                        self.seeded = false;
+                        self.flush_remaining = 0;
+                        if let Some(gfx) = self.gfx.as_ref() {
+                            gfx.force_keyframe();
+                        }
+                        tracing::info!("screen capture restarted");
+                        return true;
+                    }
+                    Err(e) => {
+                        wait = (wait * 2).min(Duration::from_secs(5));
+                        tracing::warn!(
+                            error = format!("{e:#}"),
+                            "screen capture restart failed; retrying"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub async fn start(
+            width: u16,
+            height: u16,
+            fps: u32,
+            target_display_id: Option<u32>,
+            screen_size_pts: (f64, f64),
+            cursor_scale_multiplier: f64,
+            warp_cursor_home: bool,
+            gfx: Option<crate::h264::Gfx>,
+            keyframe_on_change: KeyframeOnChange,
+            click_signal: Option<ClickSignal>,
+            flush_frames: u32,
+            display_suppressed: Option<Arc<AtomicBool>>,
+            auto_size: bool,
+            stretch: bool,
+            desktop_size: SharedDesktopSize,
+            pending_resize: PendingResize,
+            suppress_next_adopt: Arc<AtomicBool>,
+        ) -> Result<Self> {
+            let target = CaptureTarget {
+                width,
+                height,
+                fps,
+                display_id: target_display_id,
+                auto_size,
+                stretch,
+                desktop_size: desktop_size.clone(),
+            };
+            let (stream, force_full_frame) = target.open().await?;
 
             // Cursor scale = session framebuffer px ÷ display backing px.
             // SkyLight hands the cursor back at the display's backing pixels;
@@ -1190,10 +1262,6 @@ mod macos {
             // sane band; the hotspot stays accurate at any value.
             let cursor_scale = cursor_scale_multiplier.clamp(0.1, 8.0);
             tracing::debug!(
-                native_w,
-                native_h,
-                backing_w,
-                backing_h,
                 session_w = width,
                 session_h = height,
                 cursor_scale,
@@ -1215,6 +1283,7 @@ mod macos {
 
             Ok(Self {
                 stream,
+                target,
                 pending: std::collections::VecDeque::new(),
                 seeded: false,
                 force_full_frame,
@@ -1323,6 +1392,9 @@ mod macos {
                     // virtual-display path cascades into a visible session
                     // re-cycle — see Gfx::force_keyframe.
                     if crate::RESYNC_VIDEO.swap(false, Ordering::Relaxed) {
+                        tracing::info!(
+                            "manual A/V resync (Ctrl+Alt+Shift+R): forcing an IDR keyframe"
+                        );
                         gfx.force_keyframe();
                     }
                     if let Some((w, h)) = gfx.take_reactivate_request() {
@@ -1467,7 +1539,12 @@ mod macos {
                 let sample = if self.flush_remaining > 0 || self.pending_resize.has_pending() {
                     match tokio::time::timeout(self.frame_interval, self.stream.next()).await {
                         Ok(Some(sample)) => sample,
-                        Ok(None) => return Ok(None),
+                        Ok(None) => {
+                            if self.reopen_stream().await {
+                                continue;
+                            }
+                            return Ok(None);
+                        }
                         Err(_) => {
                             if self.flush_remaining > 0 {
                                 self.flush_remaining -= 1;
@@ -1489,7 +1566,12 @@ mod macos {
                 } else {
                     match self.stream.next().await {
                         Some(sample) => sample,
-                        None => return Ok(None),
+                        None => {
+                            if self.reopen_stream().await {
+                                continue;
+                            }
+                            return Ok(None);
+                        }
                     }
                 };
 

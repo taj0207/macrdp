@@ -39,6 +39,8 @@ mod rdpdr;
 mod reaper;
 #[cfg(target_os = "macos")]
 mod runloop_thread;
+#[cfg(target_os = "macos")]
+mod sck_stream;
 mod shield;
 mod stats;
 mod switcher_hud;
