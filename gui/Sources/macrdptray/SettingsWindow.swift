@@ -282,7 +282,7 @@ private struct ConnectionTab: View {
                     .font(.caption).foregroundColor(.secondary)
                 Toggle(L("Report connection quality to the client"),
                        isOn: model.boolBinding("NETWORK_AUTODETECT", default: true))
-                Text(L("Measures round-trip time and bandwidth (a short burst at login, then small probes) and reports them to clients that show connection quality, such as mstsc and Windows App. Without it they can warn “Your network might be slow” on a fast network."))
+                Text(L("Measures round-trip time with small probes and bandwidth from large pictures, and reports them to clients that show connection quality, such as mstsc and Windows App. Without it they can warn “Your network might be slow” on a fast network."))
                     .font(.caption).foregroundColor(.secondary)
                 Toggle(L("Reachable over a tailnet (Tailscale / Headscale)"), isOn: model.boolBinding("TAILNET"))
                 Text(L("Joins your tailnet as its own device so clients reach this Mac through NAT on port 3389, with no VPN app. Sign in from the menu bar after restarting."))
