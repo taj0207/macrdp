@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Source of Sources/Assets.xcassets/AppIcon.appiconset/icon.png. Full bleed: iOS rounds the corners. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#343d5c"/><stop offset="1" stop-color="#0e1524"/></linearGradient>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5f7bb8"/><stop offset="1" stop-color="#b9c9ea"/></linearGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#eef1f7"/><stop offset="1" stop-color="#a9b1c3"/></linearGradient>
+    <linearGradient id="stand" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#747d92"/><stop offset="1" stop-color="#c3cad8"/></linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ffe2b0"/><stop offset="1" stop-color="#c98a4b"/></linearGradient>
+    <clipPath id="screen"><rect x="172" y="232" width="680" height="428" rx="26"/></clipPath>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <path d="M430 690H594L612 806H412Z" fill="url(#stand)"/>
+  <rect x="340" y="796" width="344" height="36" rx="18" fill="url(#metal)"/>
+  <rect x="136" y="196" width="752" height="500" rx="58" fill="url(#metal)"/>
+  <g clip-path="url(#screen)">
+    <rect x="172" y="232" width="680" height="428" fill="url(#sky)"/>
+    <path d="M172 430C290 330 380 390 480 470S720 440 852 380V660H172Z" fill="#40609f"/>
+    <path d="M172 530C300 460 420 540 540 580S760 560 852 510V660H172Z" fill="#1d2f5c"/>
+  </g>
+  <!-- the pointer you steer from the phone -->
+  <path d="M520 400V800L616 712L678 852L752 820L690 682L820 676Z" fill="url(#gold)" stroke="#0e1524" stroke-width="30" stroke-linejoin="round" paint-order="stroke"/>
+</svg>
