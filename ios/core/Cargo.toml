@@ -28,7 +28,7 @@ core-foundation = "0.10"
 [dev-dependencies]
 # examples/fakemac.rs, the server ios/test.sh drives the app against.
 ironrdp = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330", features = ["server"] }
-ironrdp-server = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330", features = ["helper"] }
+ironrdp-server = { git = "https://github.com/clintcan/IronRDP.git", rev = "85e4fa1d57023464aedaadd64269b5cf78a6c330", features = ["helper", "egfx"] }
 async-trait = "0.1"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 png = "0.17"

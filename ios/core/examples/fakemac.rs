@@ -1,4 +1,5 @@
-//! Stand-in Mac for testing the app: serves a still test picture and prints every
+//! Stand-in Mac for testing the app: serves a still test picture (through EGFX, as the real server
+//! does, or as plain bitmaps with BITMAPS=1) with the Mac's pointer, and prints every
 //! input event it receives, one per line, without touching the real desktop. It also plays a
 //! quiet 440 Hz tone (as AAC, encoded by the real server's code), and copies "before" when a client
 //! connects and "copied" 3 s later. Typing 7 copies an image, 8 copies files, 9 changes the desktop size.
@@ -11,6 +12,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU8, AtomicU16, Ordering::Relaxed};
 use std::time::Duration;
 
+use ironrdp::dvc::encode_dvc_messages;
+use ironrdp::svc::ChannelFlags;
+use ironrdp_egfx::pdu::{CapabilitiesAdvertisePdu, CapabilitySet};
+use ironrdp_egfx::server::GraphicsPipelineHandler;
 use ironrdp::cliprdr::backend::{ClipboardMessage, CliprdrBackend, CliprdrBackendFactory};
 use ironrdp::cliprdr::pdu::{
     ClipboardFileAttributes, ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsFlags,
@@ -22,7 +27,7 @@ use ironrdp::rdpsnd::server::{NegotiatedFormat, RdpsndError};
 use tokio::sync::mpsc::UnboundedSender;
 use ironrdp_server::{
     BitmapUpdate, Credentials, DesktopSize, DisplayUpdate, KeyboardEvent, MouseEvent, PixelFormat, RdpServer,
-    CliprdrServerFactory, DisplayContext, ServerResult, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, RdpsndServerHandler,
+    CliprdrServerFactory, DisplayContext, EgfxServerMessage, GfxContext, GfxServerFactory, GfxServerHandle, RGBAPointer, ServerResult, RdpServerDisplay, RdpServerDisplayUpdates, RdpServerInputHandler, RdpsndServerHandler,
     RdpsndServerMessage, ServerEvent, ServerEventSender, SoundServerFactory, TlsIdentityCtx,
 };
 
@@ -76,29 +81,84 @@ impl RdpServerDisplay for Fake {
     async fn size(&mut self) -> DesktopSize {
         DesktopSize { width: W, height: H.load(Relaxed) }
     }
-    async fn updates(&mut self, _: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
+    async fn updates(&mut self, ctx: DisplayContext) -> ServerResult<Box<dyn RdpServerDisplayUpdates>> {
         let resized = COMMAND.compare_exchange(b'9', 0, Relaxed, Relaxed).is_ok();
         println!("{}", if resized { "client took the new size" } else { "client connected" });
-        Ok(Box::new(Updates(false)))
+        Ok(Box::new(Updates { step: 0, gfx: ctx.gfx_handle }))
     }
 }
 
-struct Updates(bool);
+struct Updates {
+    step: u32,
+    gfx: Option<GfxServerHandle>,
+}
+
+/// The whole picture as one EGFX frame, sent only once: whatever the app paints over it stays visible.
+fn send_through_egfx(gfx: &GfxServerHandle, picture: &[u8], h: u16) {
+    let mut gfx = gfx.lock().unwrap();
+    gfx.resize(W, h);
+    let surface = gfx.create_surface(W, h).expect("EGFX surface");
+    gfx.map_surface_to_output(surface, 0, 0);
+    gfx.send_uncompressed_frame(surface, picture, W, h, 0).expect("EGFX frame");
+    let channel = gfx.channel_id().expect("EGFX channel");
+    let messages = encode_dvc_messages(channel, gfx.drain_output(), ChannelFlags::SHOW_PROTOCOL).expect("EGFX messages");
+    let events = EVENTS.lock().unwrap();
+    let _ = events.as_ref().expect("set by the server").send(ServerEvent::Egfx(EgfxServerMessage::SendMessages { messages }));
+    println!("picture sent through EGFX");
+}
+
+static EVENTS: std::sync::Mutex<Option<UnboundedSender<ServerEvent>>> = std::sync::Mutex::new(None);
+
+struct Gfx;
+
+impl ServerEventSender for Gfx {
+    fn set_sender(&mut self, sender: UnboundedSender<ServerEvent>) {
+        *EVENTS.lock().unwrap() = Some(sender);
+    }
+}
+
+impl GfxServerFactory for Gfx {
+    fn build_gfx_handler(&self, _: GfxContext) -> Box<dyn GraphicsPipelineHandler> {
+        Box::new(Gfx)
+    }
+}
+
+impl GraphicsPipelineHandler for Gfx {
+    fn capabilities_advertise(&mut self, _: &CapabilitiesAdvertisePdu) {}
+    fn on_ready(&mut self, _: &CapabilitySet) {}
+}
 
 #[async_trait::async_trait]
 impl RdpServerDisplayUpdates for Updates {
     async fn next_update(&mut self) -> ServerResult<Option<DisplayUpdate>> {
-        if std::mem::replace(&mut self.0, true) {
+        // The server drops this future whenever something else happens (sound: every 20 ms), so a
+        // step counts only once it is done, and no wait is longer than a few milliseconds.
+        if self.step == 0 {
+            self.step = 1;
+            // A white square, unlike the arrow the app draws itself.
+            return Ok(Some(DisplayUpdate::RGBAPointer(RGBAPointer { cache_index: 0, width: 32, height: 32, hot_x: 0, hot_y: 0, data: vec![255; 32 * 32 * 4] })));
+        }
+        if self.step == 2 {
             while COMMAND.load(Relaxed) != b'9' {
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
             H.store(700, Relaxed);
             return Ok(Some(DisplayUpdate::Resize(DesktopSize { width: W, height: 700 })));
         }
+        if let Some(gfx) = &self.gfx {
+            while !gfx.lock().unwrap().is_ready() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
         let h = H.load(Relaxed);
-        tokio::time::sleep(Duration::from_millis(100)).await;
         let stride = NonZeroUsize::new(usize::from(W) * 4).unwrap();
         let data: Vec<u8> = (0..h).flat_map(|y| (0..W).flat_map(move |x| pixel(x, y, h))).collect();
+        if let Some(gfx) = &self.gfx {
+            send_through_egfx(gfx, &data, h);
+            self.step = 2;
+            return self.next_update().await;
+        }
+        self.step = 2;
         Ok(Some(DisplayUpdate::Bitmap(BitmapUpdate {
             x: 0,
             y: 0,
@@ -337,6 +397,7 @@ async fn main() -> anyhow::Result<()> {
         .with_input_handler(Fake)
         .with_display_handler(Fake)
         .with_bitmap_codecs(BitmapCodecs(Vec::new())) // plain bitmaps: the app has no bitmap codecs
+        .with_gfx_factory(std::env::var_os("BITMAPS").is_none().then(|| Box::new(Gfx) as Box<dyn GfxServerFactory>))
         .with_sound_factory(Some(Box::new(side.clone())))
         .with_cliprdr_factory(Some(Box::new(side)))
         .build();

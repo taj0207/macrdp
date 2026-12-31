@@ -705,7 +705,9 @@ fn connector_config(c: &Config) -> connector::Config {
         enable_audio_capture: false,
         audio_playback_mode: Some(connector::AudioPlaybackMode::Client),
         compression_type: None,
-        pointer_software_rendering: true,
+        // The app draws its own pointer. Drawn here, it would also paint the library's own picture,
+        // which stays black with EGFX, over the desktop.
+        pointer_software_rendering: false,
         multitransport_flags: None,
         // Without this, macrdp doesn't offer EGFX and sends plain bitmaps instead.
         support_dyn_vc_gfx_protocol: true,
@@ -858,6 +860,40 @@ mod tests {
         let sent = egfx.start(0).unwrap().iter().flat_map(|m| ironrdp_core::encode_vec(m.as_ref()).unwrap()).collect::<Vec<u8>>();
         let flags = (HEVC | (CapabilitiesV81Flags::AVC420_ENABLED | CapabilitiesV81Flags::SMALL_CACHE).bits()).to_le_bytes();
         assert!(sent.windows(4).any(|w| w == flags), "{sent:x?}");
+    }
+
+    /// With EGFX the picture is not in the library's `image`, so a pointer drawn there would
+    /// put black over the desktop wherever the finger moves.
+    #[test]
+    fn moving_the_pointer_leaves_the_picture_alone() {
+        let c = Config { hosts: vec![], port: 0, username: String::new(), password: String::new(), width: 640, height: 480, known_key: None };
+        let c = connector_config(&c);
+        let mut stage = ActiveStageBuilder {
+            static_channels: ironrdp::svc::StaticChannelSet::new(),
+            user_channel_id: 1002,
+            io_channel_id: 1003,
+            message_channel_id: None,
+            share_id: 0,
+            compression_type: None,
+            enable_server_pointer: c.enable_server_pointer,
+            pointer_software_rendering: c.pointer_software_rendering,
+        }
+        .build();
+        let mut image = DecodedImage::new(ironrdp::graphics::image_processing::PixelFormat::RgbA32, 640, 480);
+        // A white 32 by 32 pointer: cache index, hotspot, size, mask lengths, masks.
+        let mut pointer: Vec<u8> = [0u16, 0, 0, 32, 32, 128, 3072].iter().flat_map(|v| v.to_le_bytes()).collect();
+        pointer.extend([0xff; 3072]);
+        pointer.extend([0; 128]);
+        let mut pdu = vec![0, 0x80 | ((pointer.len() + 6) >> 8) as u8, (pointer.len() + 6) as u8, 0x09];
+        pdu.extend((pointer.len() as u16).to_le_bytes());
+        pdu.extend(pointer);
+        let mut outs = stage.process(&mut image, ironrdp::pdu::Action::FastPath, &pdu, None).unwrap();
+        for (x, y) in [(100, 100), (500, 400)] {
+            let events = Database::new().apply(to_operation(Input::MouseMove { x, y }));
+            outs.extend(stage.process_fastpath_input(&mut image, &events).unwrap());
+        }
+        let painted: Vec<_> = outs.iter().filter_map(|o| if let ActiveStageOutput::GraphicsUpdate(r) = o { Some(r) } else { None }).collect();
+        assert!(painted.is_empty(), "{painted:?}");
     }
 
     #[test]

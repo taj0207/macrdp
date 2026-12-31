@@ -36,6 +36,7 @@ grep -E "error:|Test Case.*(passed|failed)" "$OUT/xcodebuild.log" | sort -u || t
 xcrun xcresulttool export attachments --path "$OUT/result.xcresult" --output-path "$OUT/shots" >/dev/null || true
 
 want() { if grep -q "$2" "$OUT/fake.log"; then echo "ok   $1"; else echo "FAIL $1"; STATUS=1; fi; }
+want "picture by EGFX"  "^picture sent through EGFX"
 want "move"             "^Move"
 want "click"            "^Button.*button: Left, pressed: true"
 want "right-click"      "^Button.*button: Right, pressed: true"
